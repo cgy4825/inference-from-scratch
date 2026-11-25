@@ -6,7 +6,8 @@ torch.manual_seed(0)
 batch   = 1
 seq_len = 4
 d_model = 8
-d_k     = d_model          # 先做单头
+head    = 1
+d_k     = d_model // head          # 整数除法先做单头
 
 x = torch.randn(batch, seq_len, d_model)     # (1, 4, 8)
 w_q = torch.randn(d_model, d_k)              # (8, 8)
