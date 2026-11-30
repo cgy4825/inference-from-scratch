@@ -1,0 +1,85 @@
+[设备] cpu
+[数据] 下载成功，1,115,394 个字符
+[数据] 词表大小 vocab_size = 65
+[模型] 3 层 / 4 头 / n_embd=96 / block_size=128
+[模型] 参数量 359,681
+
+==================================================================
+开始训练
+==================================================================
+step     0 | train 4.1613 | val 4.1620 |    3.1s
+step   200 | train 2.5352 | val 2.5477 |   68.8s
+step   400 | train 2.3681 | val 2.3744 |  120.9s
+step   600 | train 2.2619 | val 2.2858 |  186.1s
+step   800 | train 2.1659 | val 2.2077 |  238.5s
+step  1000 | train 2.0441 | val 2.0904 |  305.7s
+step  1200 | train 1.9500 | val 2.0057 |  370.2s
+step  1400 | train 1.8685 | val 1.9674 |  423.3s
+step  1499 | train 1.8417 | val 1.9528 |  456.9s
+
+训练完成：1500 步，用时 457.1s
+吞吐约 13,441 tokens/s
+
+==================================================================
+生成样例
+==================================================================
+
+--- temperature = 0.5 ---
+
+And the say am love some so with make way
+And is to my lech stake on begiedss for him:
+And the king, of he with have the son sheer mere
+The and sure the such you be of the prowing will.
+
+TRORKE MARDIUS:
+Then me ray and the this strven somper the his
+Speal her is my me pran your man theer,
+And the seven true my freand me.
+
+TRICHARD OMI:
+In, my the my and shall the shee and with suake sobles,
+And pr
+
+--- temperature = 0.8 ---
+
+This tod the to him dead minious say:
+Of 'Breay. O not,' ruse and will foy, with and your,
+Mat-mered tell of denis stoss?
+
+GLUCENCES:
+In for mechir goin that, lent I his so!
+ING Cand heep; you wing bast and you veill,
+O to not frous he wen to bode thou: and it!
+I should gest you tond me; I wirs, not all digh;
+By server, you have way lave to hos bast wore;
+And alr, a-my my your bare lady, I knie,
+W
+
+--- temperature = 1.0 ---
+
+Secon; venfier, I the som sind, me her to liv?
+So whem; premes, you bourt, what im and toublad sued
+In low set the be word were he his Agxces, Yorce!
+A as? do, Good ene? Noo in not thiss one Scaurtss
+And could of desers his wich, thou loven
+Will wet,' my you to arm and he: gend ya?
+
+FADTERK:
+Aou, go comer in an seepy. 
+
+PULIABRD:
+Ay, wage.
+WICHLe KI Ha hand dos?
+
+HESTHEO:
+No, mas bed pirst we ren 
+
+==================================================================
+说明：
+  · temperature 越低越保守（重复多），越高越随机（容易跑飞）
+  · 生成是逐字符的，每个字符都要跑一次完整的 forward
+  · 这正是 KV Cache 想解决的问题：前面的 token 被重复计算了
+==================================================================
+
+[保存] 权重 + 配置 + 词表已写入 nanogpt_ckpt.pt
+[保存] 加载方式见文件末尾注释

@@ -1,3 +1,5 @@
 {
-    "python.defaultInterpreterPath": "/home/cgy/miniconda3/envs/aiinfra/bin/python"
+    "python.defaultInterpreterPath": "/home/cgy/miniconda3/envs/aiinfra/bin/python",
+    "python-envs.defaultEnvManager": "ms-python.python:conda",
+    "python-envs.defaultPackageManager": "ms-python.python:conda"
 }
