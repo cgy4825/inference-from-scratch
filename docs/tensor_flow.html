@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>推理张量流程图 — nanoGPT / KV Cache</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --ink: #25313d;
+    --muted: #7b8894;
+    --line: #c9d3dd;
+    --c-in: #6b7785;
+    --c-emb: #3b7dd8;
+    --c-attn: #8b5cf6;
+    --c-cache: #e8871e;
+    --c-res: #22a06b;
+    --c-ffn: #0e9aa7;
+    --c-out: #d64545;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 20px 60px;
+    background: var(--bg); color: var(--ink);
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: .02em; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 22px; }
+  .sub code { background: #e6ebf0; padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+  h2 {
+    font-size: 15px; margin: 34px 0 16px; padding-left: 10px;
+    border-left: 4px solid var(--c-attn); color: #33414d;
+  }
+
+  /* ---------- 流程容器 ---------- */
+  .col { display: flex; flex-direction: column; align-items: center; }
+  .row { display: flex; align-items: stretch; gap: 0; width: 100%; justify-content: center; }
+
+  /* ---------- 节点 ---------- */
+  .node {
+    display: flex; align-items: center; gap: 14px;
+    width: 100%; max-width: 760px;
+  }
+  .box {
+    flex: 1; padding: 11px 16px; border-radius: 9px;
+    background: #fff; border: 2px solid var(--line);
+    text-align: center; font-size: 14px; font-weight: 600;
+    box-shadow: 0 1px 3px rgba(30,50,70,.06);
+  }
+  .shape {
+    width: 240px; flex: none;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 12.5px; color: var(--muted);
+    padding: 4px 0 4px 12px; border-left: 2px solid #dde5ec;
+  }
+  .note {
+    grid-column: 1 / -1; font-size: 12px; color: #8a6d3b;
+    background: #fdf6e3; border-radius: 6px; padding: 7px 12px;
+    margin: 6px 0 0; border-left: 3px solid #e8c46a;
+  }
+
+  /* ---------- 操作标签（箭头上的文字） ---------- */
+  .op {
+    display: flex; align-items: center; gap: 8px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 12.5px; color: #5b6875; padding: 9px 0;
+    width: 100%; max-width: 760px;
+  }
+  .op::before {
+    content: "↓"; color: var(--line); font-size: 19px;
+    width: 20px; text-align: center; flex: none;
+  }
+
+  /* ---------- 配色 ---------- */
+  .in     .box { border-color: var(--c-in);    color: var(--c-in); }
+  .emb    .box { border-color: var(--c-emb);   color: var(--c-emb); }
+  .attn   .box { border-color: var(--c-attn);  color: var(--c-attn); }
+  .ffn    .box { border-color: var(--c-ffn);   color: var(--c-ffn); }
+  .out    .box { border-color: var(--c-out);   color: var(--c-out); }
+
+  .cache-node .box {
+    border-color: var(--c-cache); color: #a35a00;
+    background: #fff8ed;
+  }
+  .res-node .box {
+    border-color: var(--c-res); color: var(--c-res);
+    background: #f0fbf6; border-style: dashed;
+  }
+  .group .box {
+    border-color: #b9c4d0; color: #4a5b69;
+    background: #f8fafc; border-style: dashed; font-weight: 500;
+  }
+  .keep .box { background: #eef6ff; border-color: #6aa6e8; }
+  .const .box { border-color: var(--c-res); color: var(--c-res); background: #f2fbf7; }
+
+  /* ---------- 分组外框 ---------- */
+  .frame {
+    width: 100%; max-width: 780px; margin: 14px 0;
+    border: 2px dashed #cfd9e3; border-radius: 14px;
+    padding: 18px 14px 20px; position: relative; background: #fbfcfe;
+  }
+  .frame > .label {
+    position: absolute; top: -12px; left: 18px;
+    background: var(--bg); padding: 0 10px;
+    font-size: 12px; font-weight: 700; color: #6b7d8d;
+    letter-spacing: .05em;
+  }
+  .frame.attn-frame { border-color: #d9cdf7; background: #fbf9ff; }
+  .frame.attn-frame > .label { color: #7c5cd6; }
+  .frame.ffn-frame { border-color: #c4e8eb; background: #f9fdfe; }
+  .frame.ffn-frame > .label { color: #0e7c87; }
+
+  /* ---------- 表格 ---------- */
+  table {
+    width: 100%; border-collapse: collapse; margin-top: 14px;
+    font-size: 13px; background: #fff;
+    border-radius: 10px; overflow: hidden;
+    box-shadow: 0 1px 3px rgba(30,50,70,.06);
+  }
+  th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid #eef2f6; }
+  th { background: #f0f4f8; font-weight: 700; color: #45535f; font-size: 12.5px; }
+  td.mono { font-family: "Cascadia Code", Consolas, monospace; color: #2f6fd0; }
+  tr:last-child td { border-bottom: none; }
+  .hl { background: #fff8ed; }
+
+  /* ---------- 图例 ---------- */
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 6px 0 4px; font-size: 12.5px; }
+  .legend span { display: flex; align-items: center; gap: 6px; color: #5b6875; }
+  .dot { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+
+  @media (max-width: 800px) {
+    .shape { width: 150px; font-size: 11px; }
+    .box { font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>推理张量流程图</h1>
+<div class="sub">
+  nanoGPT / KV Cache &nbsp;·&nbsp; 配置
+  <code>B=1, T=5, C=96, H=4, d_k=24, V=65, L=3</code>
+  &nbsp;·&nbsp; 对应代码 <code>nanogpt_kvcache.py</code>
+</div>
+
+<div class="legend">
+  <span><i class="dot" style="background:#3b7dd8"></i>Embedding</span>
+  <span><i class="dot" style="background:#8b5cf6"></i>Attention</span>
+  <span><i class="dot" style="background:#e8871e"></i>KV Cache</span>
+  <span><i class="dot" style="background:#22a06b"></i>残差</span>
+  <span><i class="dot" style="background:#0e9aa7"></i>FFN</span>
+  <span><i class="dot" style="background:#d64545"></i>输出</span>
+</div>
+
+<!-- ============================================================ -->
+<h2>第一部分 · 整体数据流（prefill）</h2>
+<!-- ============================================================ -->
+
+<div class="col">
+
+  <div class="node in">
+    <div class="box">文字 "hello"</div>
+    <div class="shape">str</div>
+  </div>
+
+  <div class="op">encode() &nbsp;查 stoi 字典</div>
+
+  <div class="node in">
+    <div class="box">idx</div>
+    <div class="shape">(1, 5) · int64</div>
+  </div>
+
+  <div class="op">token_embedding_table &nbsp;nn.Embedding(65, 96)</div>
+
+  <div class="node emb">
+    <div class="box">tok_emb</div>
+    <div class="shape">(1, 5, 96) · float32</div>
+  </div>
+
+  <div class="op">+ position_embedding_table(arange(T)) &nbsp;← 广播</div>
+
+  <div class="node const">
+    <div class="box">pos_emb</div>
+    <div class="shape">(5, 96) &nbsp;← 注意不是 (B,T,C)</div>
+  </div>
+
+  <div class="op">相加</div>
+
+  <div class="node keep">
+    <div class="box">x &nbsp;（Block 的输入）</div>
+    <div class="shape">(1, 5, 96)</div>
+  </div>
+
+  <div class="group note" style="max-width:760px;">
+    ↓ 依次通过 L = 3 个 Block（形状守恒，见第二部分）
+  </div>
+
+  <div class="node keep">
+    <div class="box">x &nbsp;（Block 的输出）</div>
+    <div class="shape">(1, 5, 96) &nbsp;← 形状未变</div>
+  </div>
+
+  <div class="op">ln_f &nbsp;nn.LayerNorm(96)</div>
+
+  <div class="node keep">
+    <div class="box">x</div>
+    <div class="shape">(1, 5, 96)</div>
+  </div>
+
+  <div class="op">lm_head &nbsp;nn.Linear(96, 65)</div>
+
+  <div class="node out">
+    <div class="box">logits</div>
+    <div class="shape">(1, 5, 65) &nbsp;← 第三维是 vocab！</div>
+  </div>
+
+  <div class="op">只取最后一位 &nbsp;logits[:, -1, :]</div>
+
+  <div class="node out">
+    <div class="box">last_logits</div>
+    <div class="shape">(1, 65)</div>
+  </div>
+
+  <div class="op">softmax(dim=-1)</div>
+
+  <div class="node out">
+    <div class="box">probs</div>
+    <div class="shape">(1, 65) &nbsp;· 和为 1</div>
+  </div>
+
+  <div class="op">argmax / multinomial</div>
+
+  <div class="node in">
+    <div class="box">next_id</div>
+    <div class="shape">(1, 1) · int64</div>
+  </div>
+
+  <div class="op">itos[...]</div>
+
+  <div class="node in">
+    <div class="box">下一个字</div>
+    <div class="shape">str</div>
+  </div>
+
+</div>
+
+<!-- ============================================================ -->
+<h2>第二部分 · Block 内部（含 KV Cache 读写点）</h2>
+<!-- ============================================================ -->
+
+<div class="col">
+
+  <div class="node keep">
+    <div class="box">x &nbsp;（输入）</div>
+    <div class="shape">(B, T_new, C)</div>
+  </div>
+
+  <div class="frame attn-frame">
+    <div class="label">① 注意力分支（残差 ① 的支路）</div>
+
+    <div class="col">
+      <div class="op">ln1 &nbsp;nn.LayerNorm(C)</div>
+
+      <div class="node keep">
+        <div class="box">h</div>
+        <div class="shape">(B, T_new, C)</div>
+      </div>
+
+      <div class="op">三个投影 &nbsp;W_q / W_k / W_v &nbsp;都是 (C, C)</div>
+
+      <div class="node attn">
+        <div class="box">Q_new / K_new / V_new &nbsp;（每头一份）</div>
+        <div class="shape">(B, T_new, d_k) &nbsp;← 直接就是 d_k</div>
+      </div>
+      <div class="note" style="max-width:740px;">
+        <code>nanogpt_kvcache.py</code> 是 <b>per-head 投影</b>：每个头自带
+        <code>nn.Linear(C, d_k)</code>，投影完直接是 d_k 维，
+        最后由 <code>CachedMultiHeadAttention</code> 用 <code>cat</code> 拼回 C 维。
+        <br>（另一种写法是"一个大矩阵 (C,C) 投影再 view+transpose 切分"，数学等价。）
+      </div>
+
+      <div class="node cache-node">
+        <div class="box">★ 读取 cache：K_past, V_past</div>
+        <div class="shape">(B, H, T_past, d_k)</div>
+      </div>
+
+      <div class="op">★ torch.cat([past, new], dim=1) &nbsp;← 沿时间维！</div>
+
+      <div class="node cache-node">
+        <div class="box">★ 写入 cache：K_all, V_all</div>
+        <div class="shape">(B, H, T_all, d_k) &nbsp;T_all = T_past + T_new</div>
+      </div>
+      <div class="note" style="max-width:740px;">
+        <b>最容易错的一步</b>：这里是 <code>dim=1</code>（3D 张量 <code>(B,T,dk)</code> 的时间维），
+        在 4D 张量 <code>(B,H,T,dk)</code> 里是 <code>dim=2</code>。
+        统一记法：<b>时间维永远 = <code>dim=-2</code></b>。
+      </div>
+
+      <div class="op">各头独立算完 → 按头 cat 拼接（概念上等价于四维视角）</div>
+
+      <div class="node attn">
+        <div class="box">Q_all &nbsp;/&nbsp; K_all &nbsp;/&nbsp; V_all</div>
+        <div class="shape">Q:(B,H,T_new,dk) &nbsp; K/V:(B,H,T_all,dk)</div>
+      </div>
+
+      <div class="op">scores = Q_all @ K_all^T / sqrt(d_k)</div>
+
+      <div class="node attn">
+        <div class="box">scores</div>
+        <div class="shape">(B, H, T_new, T_all) &nbsp;← 非方阵</div>
+      </div>
+      <div class="note" style="max-width:740px;">
+        <b>如果 scores 是方阵，说明你把 Q 也算成 T_all 了</b> —— 那就等于没省计算。
+        decode 时这里是 <code>(B,H,1,T_all)</code>，只有一行。
+      </div>
+
+      <div class="op">causal mask（仅 prefill，T_new &gt; 1 时需要）</div>
+
+      <div class="node attn">
+        <div class="box">scores_masked</div>
+        <div class="shape">上三角填 -inf</div>
+      </div>
+
+      <div class="op">softmax(dim=-1) &nbsp;← 沿 key 方向</div>
+
+      <div class="node attn">
+        <div class="box">★ attention weights</div>
+        <div class="shape">(B, H, T_new, T_all) &nbsp;每行和为 1</div>
+      </div>
+      <div class="note" style="max-width:740px;">
+        <b>PDF 要求标注的就是这个张量</b>。它表示"位置 i 对位置 j 关注多少"。
+      </div>
+
+      <div class="op">@ V_all &nbsp;加权求和</div>
+
+      <div class="node attn">
+        <div class="box">out</div>
+        <div class="shape">(B, H, T_new, d_k)</div>
+      </div>
+
+      <div class="op">torch.cat(各头结果, dim=-1) &nbsp;拼回 C 维</div>
+
+      <div class="node attn">
+        <div class="box">out</div>
+        <div class="shape">(B, T_new, C)</div>
+      </div>
+
+      <div class="op">@ W_o &nbsp;nn.Linear(C, C)</div>
+
+      <div class="node attn">
+        <div class="box">attn_out</div>
+        <div class="shape">(B, T_new, C)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="op" style="color:#22a06b;font-weight:600;">(+) 残差 ① &nbsp;y = x + attn_out</div>
+
+  <div class="node res-node">
+    <div class="box">y</div>
+    <div class="shape">(B, T_new, C) &nbsp;← 形状回到原样</div>
+  </div>
+
+  <div class="frame ffn-frame">
+    <div class="label">② FFN 分支（残差 ② 的支路）</div>
+
+    <div class="col">
+      <div class="op">ln2 &nbsp;nn.LayerNorm(C)</div>
+
+      <div class="node keep">
+        <div class="box">h2</div>
+        <div class="shape">(B, T_new, C)</div>
+      </div>
+
+      <div class="op">Linear(C, 4C) &nbsp;↑ 升维</div>
+
+      <div class="node ffn">
+        <div class="box">h2 &nbsp;（宽了 4 倍）</div>
+        <div class="shape">(B, T_new, 4C) = (B,T,384)</div>
+      </div>
+
+      <div class="op">GELU</div>
+
+      <div class="node ffn">
+        <div class="box">h2</div>
+        <div class="shape">(B, T_new, 4C)</div>
+      </div>
+
+      <div class="op">Linear(4C, C) &nbsp;↓ 降维</div>
+
+      <div class="node ffn">
+        <div class="box">ffn_out</div>
+        <div class="shape">(B, T_new, C)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="op" style="color:#22a06b;font-weight:600;">(+) 残差 ② &nbsp;x = y + ffn_out</div>
+
+  <div class="node res-node">
+    <div class="box">x &nbsp;（输出）</div>
+    <div class="shape">(B, T_new, C) &nbsp;← 与输入完全相同</div>
+  </div>
+
+  <div class="note" style="max-width:780px;background:#eef6ff;border-left-color:#6aa6e8;color:#3a5f8a;">
+    <b>形状守恒是 Block 可以堆叠任意多层的唯一前提。</b>
+    输入 (B,T,C) → 输出 (B,T,C)，所以 Block 1 的输出可以直接喂给 Block 2。
+  </div>
+
+</div>
+
+<!-- ============================================================ -->
+<h2>第三部分 · prefill vs decode 的差异</h2>
+<!-- ============================================================ -->
+
+<table>
+  <tr>
+    <th style="width:26%">项目</th>
+    <th style="width:37%">prefill</th>
+    <th style="width:37%">decode</th>
+  </tr>
+  <tr><td>T_new</td><td class="mono">T_prompt（可能 &gt; 1）</td><td class="mono">1</td></tr>
+  <tr><td>输入 idx</td><td class="mono">(B, T_prompt)</td><td class="mono">(B, 1)</td></tr>
+  <tr><td>cache 参数</td><td class="mono">None</td><td class="mono">上一轮的 cache</td></tr>
+  <tr><td>位置编码范围</td><td class="mono">arange(0, T)</td><td class="mono">arange(T_past, T_past+1)</td></tr>
+  <tr><td>cache 输出位置数</td><td class="mono">T</td><td class="mono">T_past + 1</td></tr>
+  <tr class="hl"><td><b>需要 causal mask</b></td><td class="mono"><b>✅ 需要</b></td><td class="mono"><b>❌ 不需要</b></td></tr>
+  <tr class="hl"><td><b>scores 形状</b></td><td class="mono"><b>(B,H,T,T) 方阵</b></td><td class="mono"><b>(B,H,1,T_all) 一行</b></td></tr>
+  <tr><td>logits 有意义的位</td><td>最后一个位置</td><td>唯一一个位置</td></tr>
+  <tr><td>对 cache 的操作</td><td><b>建立</b></td><td><b>读取 + 追加</b></td></tr>
+</table>
+
+<div class="note" style="max-width:780px;margin-top:14px;">
+  <b>为什么 decode 不需要 mask：</b>
+  decode 时只有 1 个 query，它的全局位置是 T_past，能看到 key 的 0..T_past（全部历史 + 自己），
+  本来就全可见。<b>如果误加 mask，会把历史全遮掉，模型只能看到第一个字——形状全对但结果全错。</b>
+</div>
+
+<!-- ============================================================ -->
+<h2>第四部分 · KV Cache 生命周期</h2>
+<!-- ============================================================ -->
+
+<table>
+  <tr>
+    <th>阶段</th><th>输入 token 数</th><th>cache 位置数（T_all）</th><th>对 cache 的操作</th>
+  </tr>
+  <tr><td>prefill</td><td class="mono">5</td><td class="mono">5</td><td>建立（写入 5 个位置）</td></tr>
+  <tr><td>decode 1</td><td class="mono">1</td><td class="mono">6</td><td>读取 5 + 追加 1</td></tr>
+  <tr><td>decode 2</td><td class="mono">1</td><td class="mono">7</td><td>读取 6 + 追加 1</td></tr>
+  <tr><td>decode 3</td><td class="mono">1</td><td class="mono">8</td><td>读取 7 + 追加 1</td></tr>
+  <tr><td>…</td><td class="mono">…</td><td class="mono">…</td><td>…</td></tr>
+  <tr><td>decode N</td><td class="mono">1</td><td class="mono">5+N</td><td>读取 4+N + 追加 1</td></tr>
+</table>
+
+<div class="note" style="max-width:780px;margin-top:14px;">
+  <b>张量数量</b>：层数 L × 头数 H × 2（K 和 V）= 3 × 4 × 2 = <b>24 个张量</b><br>
+  <b>嵌套结构</b>：<code>caches[层号][头号] = (K, V)</code>，
+  其中 K 的形状是 <code>(B, T_all, d_k)</code>
+</div>
+
+<!-- ============================================================ -->
+<h2>第五部分 · 三个形状不变量（用来检查实现）</h2>
+<!-- ============================================================ -->
+
+<table>
+  <tr><th style="width:8%">#</th><th style="width:46%">不变量</th><th style="width:46%">违反说明什么</th></tr>
+  <tr>
+    <td><b>①</b></td>
+    <td class="mono">Block: (B,T,C) → (B,T,C)</td>
+    <td>输入输出形状不同 → 不能堆叠，残差接线错了</td>
+  </tr>
+  <tr>
+    <td><b>②</b></td>
+    <td class="mono">Q: (B,H,T_new,d_k)<br>K/V: (B,H,T_all,d_k)<br>scores: (B,H,T_new,T_all)</td>
+    <td>scores 是方阵 → 你把 Q 也算成 T_all 了，等于没省计算</td>
+  </tr>
+  <tr>
+    <td><b>③</b></td>
+    <td class="mono">logits: (B, T_new, vocab_size)</td>
+    <td>第三维不是 vocab → 最经典的误判</td>
+  </tr>
+</table>
+
+<div class="sub" style="margin-top:36px;text-align:center;">
+  配合同目录的 <code>tensor_flow.md</code>（完整说明 + 自测题）
+</div>
+
+</div>
+</body>
+</html>
