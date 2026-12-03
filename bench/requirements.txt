@@ -1,0 +1,11 @@
+# bench/ 目录的依赖
+#
+# vllm 本身不在这个文件里——它由服务端环境提供，
+# 脚本只作为客户端通过 HTTP 访问。
+aiohttp>=3.9
+
+# prefix_sweep.py 的线性拟合需要
+numpy>=1.24
+
+# bench.py 用 torch 读取 GPU 型号来命名输出文件（可选，缺失时降级为 "cpu" 标签）
+# torch 通常随 vllm 一起装在服务端环境中，这里不强制
