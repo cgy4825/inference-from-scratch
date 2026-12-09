@@ -1,40 +1,28 @@
 """把模拟器快照渲染成「与 vLLM 论文 Fig 6/7 同构」的可交互 HTML 页面。
 
-为什么要同构
-------------
-看论文时 Fig 6（block table translation）和 Fig 7（两个请求同时存储）
-是理解 PagedAttention 的关键图。把它们做成动画，
-读论文时就能一眼对上"这个箭头对应代码里的哪一步"。
-
-面板与论文图的对应关系
-----------------------
+面板与论文图的对应
+------------------
 ::
 
-    Fig 4  vLLM 系统总览      → 面板① 顶部的组件关系示意
+    Fig 4  vLLM 系统总览      → 面板① 顶部组件调用链 + Scheduler 队列
     Fig 6  Block table 翻译   → 面板③ 逻辑块 ─↓─ 物理块（核心）
-    Fig 7  两请求同时存储     → 面板③ 多个请求并列 + 共享物理块池
-    Fig 5  分块注意力         → 面板③ 物理块上标 ref_cnt / 已填 token
+    Fig 7  两请求同时存储     → 面板③ 多请求并列 + 面板② 物理块池
+    Fig 5  分块注意力         → 物理块上标 ref_cnt / 已填 token
 
-    （Fig 3 的"三种浪费"需要连续分配对照组，留待后续加"对比模式"）
+    （Fig 3 的"三种浪费"需要连续分配对照组，留待"对比模式"）
 
-布局
-----
-::
+阶段叙事
+--------
+58 帧如果没有结构，看的人会跟丢。所以从仿真数据里**自动检测**阶段边界
+（不硬编码步数，换场景也适用）：
 
-    ┌──────────────────────────────────────────────────────────┐
-    │ ① Scheduler（Fig 4 的 Scheduler 节点）                   │
-    ├──────────────────────────────────────────────────────────┤
-    │ ② 物理块池（Fig 7 底部的 physical blocks）               │
-    ├──────────────────────────────────────────────────────────┤
-    │ ③ Block Table Translation（Fig 6/7 的核心）              │
-    │     req0   [L0]  [L1]  [L2]                              │
-    │             ↓     ↓     ↓                                │
-    │           [P23] [P22] [P21]                              │
-    ├──────────────────────────────────────────────────────────┤
-    │ ④ 本步数据流（哪个组件调用了哪个）                       │
-    ├──────────────────────────────────────────────────────────┤
-    │ ⑤ 指标                                                    │
-    └──────────────────────────────────────────────────────────┘
+    ① 加载期   step 0                  → 最后一次 admit
+    ② 增长期   最后一次 admit + 1       → 首次 finish − 1
+    ③ 释放期   首次 finish             → 最后一次 finish
+    ④ 已清空   最后一次 finish + 1      → 结束
+
+边界由事件决定的理由：``admit`` 事件标出加载结束，``finish`` 事件标出释放开始，
+这是仿真语义里真实存在的转折点，不是拍脑袋切段。
 """
 
 from __future__ import annotations
@@ -43,6 +31,31 @@ import json
 from typing import Any
 
 from ..sim.core import Snapshot
+
+
+# 阶段定义：索引 0..3
+_STAGE_DEFS = [
+    {
+        "label": "加载期",
+        "desc": "新请求到达 → 进 Scheduler.waiting → 按 FCFS 被接纳。"
+                "KVCacheManager 为它分配 prompt 所需的块，写入 BlockTable。",
+    },
+    {
+        "label": "增长期",
+        "desc": "所有请求并发生成 token。每填满一块，KVCacheManager 就向 "
+                "BlockPool 再要一块。空闲块持续下降，这是 PagedAttention "
+                "「按需分配」最直观的阶段。",
+    },
+    {
+        "label": "释放期",
+        "desc": "先到的请求陆续完成，KVCacheManager.free() 把块还给 BlockPool，"
+                "空出来的块立刻能被 waiting 队列里的请求用上。",
+    },
+    {
+        "label": "已清空",
+        "desc": "所有请求完成，物理块池恢复全空闲。",
+    },
+]
 
 
 def _frame(snap: Snapshot) -> dict[str, Any]:
@@ -63,7 +76,6 @@ def _frame(snap: Snapshot) -> dict[str, Any]:
         "free_stack": snap.free_stack,
         "num_free": snap.num_free,
         "largest_run": snap.largest_free_run,
-        # 有序：running 在前，finished 在后，便于看当前的块表
         "tables": [
             {"id": rid, "ids": list(ids),
              "tokens": next((r["tokens"] for r in snap.running if r["id"] == rid), None),
@@ -73,9 +85,7 @@ def _frame(snap: Snapshot) -> dict[str, Any]:
         "waiting": snap.waiting,
         "running": snap.running,
         "finished": snap.finished,
-        "events": [
-            {"kind": e.kind, "text": e.text} for e in snap.events
-        ],
+        "events": [{"kind": e.kind, "text": e.text} for e in snap.events],
         "m": {
             "util": snap.utilization,
             "alloc": snap.allocated_blocks,
@@ -87,8 +97,58 @@ def _frame(snap: Snapshot) -> dict[str, Any]:
     }
 
 
+def annotate_stages(frames: list[dict[str, Any]]) -> None:
+    """就地给每一帧打上 ``stage`` 与 ``stage_note``。
+
+    边界来源：
+      - ``admit`` 事件 → 加载期结束
+      - ``finish`` 事件 → 释放期开始 / 结束
+    """
+    if not frames:
+        return
+
+    def steps_with(kind: str) -> list[int]:
+        return [f["step"] for f in frames
+                if any(e["kind"] == kind for e in f["events"])]
+
+    admit_steps = steps_with("admit")
+    finish_steps = steps_with("finish")
+    last_step = frames[-1]["step"]
+
+    load_end = admit_steps[-1] if admit_steps else -1
+    free_start = finish_steps[0] if finish_steps else last_step + 1
+    free_end = finish_steps[-1] if finish_steps else last_step
+
+    for f in frames:
+        st = f["step"]
+        if st <= load_end:
+            f["stage"] = 0
+            f["stage_note"] = ""
+        elif st < free_start:
+            f["stage"] = 1
+            # 在增长期里标出"块池最紧张"的时刻
+            f["stage_note"] = ""
+        elif st <= free_end:
+            f["stage"] = 2
+            f["stage_note"] = ""
+        else:
+            f["stage"] = 3
+            f["stage_note"] = ""
+
+    # 增长期里空闲块最少的那一帧加一句提示
+    grow = [f for f in frames if f["stage"] == 1]
+    if grow:
+        tightest = min(grow, key=lambda f: f["m"]["free"])
+        tightest["stage_note"] = (
+            f"← 块池最紧张的这一刻：只剩 {tightest['m']['free']} 个空闲块，"
+            f"已分配 {tightest['m']['alloc']} 个"
+        )
+
+
 def build_frames(snaps: list[Snapshot]) -> list[dict[str, Any]]:
-    return [_frame(s) for s in snaps]
+    frames = [_frame(s) for s in snaps]
+    annotate_stages(frames)
+    return frames
 
 
 # ---------------------------------------------------------------------------
@@ -102,117 +162,127 @@ _T = r"""<!DOCTYPE html>
 <title>__TITLE__</title>
 <style>
   :root{
-    --bg:#0e1217; --pnl:#151b22; --pnl2:#1a222b; --line:#27313c;
+    --bg:#0e1217; --pnl:#151b22; --line:#27313c;
     --tx:#e0e7ef; --dim:#7d8b9a; --acc:#4da3ff;
     --g:#3ddc84; --r:#ff6b6b; --y:#ffc247; --p:#b78cff; --c:#4dd8d8;
   }
   *{box-sizing:border-box}
-  body{margin:0;padding:13px 17px 24px;background:var(--bg);color:var(--tx);
+  body{margin:0;padding:12px 16px 22px;background:var(--bg);color:var(--tx);
        font-family:"DejaVu Sans","Segoe UI",system-ui,sans-serif;font-size:13px}
-  h1{font-size:15.5px;margin:0 0 3px;font-weight:650}
-  .sub{color:var(--dim);font-size:11.5px;margin-bottom:11px}
-
-  /* 论文图号提示 */
+  h1{font-size:15px;margin:0 0 2px;font-weight:650}
+  .sub{color:var(--dim);font-size:11px;margin-bottom:10px}
   .figref{display:inline-block;padding:1px 6px;border-radius:4px;
-          background:#1f2a36;color:var(--c);font-size:10.5px;font-weight:600;
+          background:#1f2a36;color:var(--c);font-size:10px;font-weight:600;
           margin-left:6px;vertical-align:middle}
 
   /* 控制条 */
   .ctrl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
         background:var(--pnl);border:1px solid var(--line);border-radius:8px;
-        padding:8px 12px;margin-bottom:11px}
+        padding:8px 12px;margin-bottom:9px}
   button{background:#212a35;color:var(--tx);border:1px solid var(--line);
          border-radius:6px;padding:5px 11px;cursor:pointer;font:inherit;
          font-size:12.5px;transition:.12s}
   button:hover{background:#2b3642;border-color:#3a4858}
   button:active{transform:translateY(1px)}
   button.pri{background:var(--acc);color:#04121f;border-color:var(--acc);
-             font-weight:700;min-width:84px}
+             font-weight:700;min-width:82px}
   button.pri:hover{background:#6cb5ff}
-  input[type=range]{flex:1;min-width:130px;accent-color:var(--acc)}
-  .step{font-variant-numeric:tabular-nums;color:var(--dim);min-width:72px;
+  input[type=range]{flex:1;min-width:120px;accent-color:var(--acc)}
+  .step{font-variant-numeric:tabular-nums;color:var(--dim);min-width:66px;
         font-size:12px}
   select{background:#212a35;color:var(--tx);border:1px solid var(--line);
          border-radius:6px;padding:5px 6px;font:inherit;font-size:12.5px}
 
+  /* ===== 阶段条 ===== */
+  .stages{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;
+          margin-bottom:8px}
+  .stg{padding:7px 10px;border-radius:7px;background:var(--pnl);
+       border:1px solid var(--line);transition:.15s;position:relative}
+  .stg .sn{font-size:9.5px;color:#56636f;letter-spacing:.4px}
+  .stg .st{font-size:12px;color:#8695a4;margin-top:1px;font-weight:600}
+  .stg.done{border-color:#2a5642}
+  .stg.done .sn{color:#3f7a5c}
+  .stg.done .st{color:#5fa87e}
+  .stg.on{background:#122a40;border-color:var(--acc);box-shadow:0 0 0 1px #4da3ff33}
+  .stg.on .sn{color:var(--acc)}
+  .stg.on .st{color:#d3e6fa}
+  .stgdesc{background:#121a23;border-left:2px solid var(--acc);border-radius:0 6px 6px 0;
+           padding:7px 11px;font-size:11.5px;color:#a9b8c7;
+           margin-bottom:10px;min-height:34px}
+  .stgdesc b{color:#dceaf8}
+  .tighter{color:var(--y);font-weight:600}
+
   .panel{background:var(--pnl);border:1px solid var(--line);border-radius:8px;
-         padding:10px 12px 11px;margin-bottom:10px}
-  .panel h2{font-size:12.5px;margin:0 0 7px;font-weight:650;
+         padding:9px 12px 10px;margin-bottom:9px}
+  .panel h2{font-size:12px;margin:0 0 6px;font-weight:650;
             display:flex;align-items:center;gap:6px}
   .num{display:inline-flex;align-items:center;justify-content:center;
        width:16px;height:16px;border-radius:4px;background:#2a3542;
        color:var(--acc);font-size:10px;font-weight:700}
-  .note{color:var(--dim);font-size:10.5px;margin:-3px 0 7px}
+  .note{color:var(--dim);font-size:10.5px;margin:-2px 0 6px}
 
-  /* 架构示意（Fig 4 风格） */
-  .arch{display:flex;align-items:center;gap:7px;flex-wrap:wrap;
-        font-size:11px;color:var(--dim);margin-bottom:8px}
-  .node{padding:3px 9px;border-radius:5px;background:#1d2733;
+  .arch{display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+        font-size:10.5px;color:var(--dim);margin-bottom:7px}
+  .node{padding:2px 8px;border-radius:4px;background:#1d2733;
         border:1px solid #2c3947;color:#a8b8c8}
   .node.hl{background:#12314a;border-color:var(--acc);color:var(--acc)}
   .arrowc{color:#3d4c5c}
 
-  /* 队列 */
-  .queues{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
-  .q{border-left:2px solid #2c3947;padding-left:8px}
-  .qlab{font-size:10px;color:var(--dim);letter-spacing:.4px;margin-bottom:3px}
-  .chips{display:flex;flex-wrap:wrap;gap:4px;min-height:20px}
-  .chip{padding:1px 7px;border-radius:9px;font-size:11px;
+  .queues{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+  .q{border-left:2px solid #2c3947;padding-left:7px}
+  .qlab{font-size:9.5px;color:var(--dim);letter-spacing:.35px;margin-bottom:2px}
+  .chips{display:flex;flex-wrap:wrap;gap:4px;min-height:19px}
+  .chip{padding:1px 7px;border-radius:9px;font-size:10.5px;
         font-variant-numeric:tabular-nums}
   .chip.w{background:#2b2418;color:var(--y)}
   .chip.rn{background:#132a20;color:var(--g)}
   .chip.fn{background:#1a2530;color:var(--dim)}
-  .none{color:#48535f;font-size:10.5px;font-style:italic}
+  .none{color:#48535f;font-size:10px;font-style:italic}
 
-  /* 物理块池 */
   .pool{display:grid;grid-template-columns:repeat(24,1fr);gap:3px}
-  .pb{position:relative;height:32px;border-radius:3px;background:#0a0e13;
+  .pb{position:relative;height:30px;border-radius:3px;background:#0a0e13;
       border:1px solid #212a34;overflow:hidden}
   .pb .f{position:absolute;left:0;right:0;bottom:0}
   .pb .t{position:absolute;inset:0;display:flex;align-items:center;
          justify-content:center;font-size:8.5px;color:#8798aa;
          font-variant-numeric:tabular-nums}
 
-  /* ===== 核心：Block Table 翻译（Fig 6 / Fig 7） ===== */
-  .xr{display:flex;align-items:flex-start;gap:9px;margin-bottom:9px}
+  /* Block Table 翻译 */
+  .xr{display:flex;align-items:flex-start;gap:8px;margin-bottom:8px}
   .xr:last-child{margin-bottom:0}
-  .xlab{width:52px;flex:none;font-size:11.5px;font-weight:600;
-        font-variant-numeric:tabular-nums;padding-top:16px}
+  .xlab{width:74px;flex:none;font-size:10.5px;font-weight:600;
+        font-variant-numeric:tabular-nums;padding-top:15px}
   .xbody{flex:1;min-width:0}
   .grid{display:grid;gap:4px;justify-content:start}
-  .lb,.qb{height:24px;border-radius:4px;display:flex;align-items:center;
-          justify-content:center;font-size:9.5px;font-variant-numeric:tabular-nums}
+  .lb,.qb{height:23px;border-radius:4px;display:flex;align-items:center;
+          justify-content:center;font-size:9px;font-variant-numeric:tabular-nums}
   .lb{background:#1e2a37;border:1px dashed #34465a;color:#96a8bb}
-  .arw{height:14px;display:flex;align-items:center;justify-content:center;
-       color:#3f5266;font-size:12px;line-height:1}
+  .arw{height:13px;display:flex;align-items:center;justify-content:center;
+       color:#3f5266;font-size:11px;line-height:1}
   .qb{position:relative;overflow:hidden;border:1px solid;font-weight:600}
   .qb .f{position:absolute;left:0;right:0;bottom:0}
   .qb .t{position:absolute;inset:0;display:flex;align-items:center;
-         justify-content:center;font-size:9px;text-shadow:0 1px 2px #000b}
-  .xempty{color:#48535f;font-size:11px;font-style:italic;padding:6px 0}
+         justify-content:center;font-size:8.5px;text-shadow:0 1px 2px #000b}
+  .xempty{color:#48535f;font-size:10.5px;font-style:italic;padding:5px 0}
 
-  /* 事件 */
-  .ev{display:flex;gap:7px;font-size:11.5px;line-height:1.5;padding:1.5px 0}
-  .ev .k{flex:none;width:66px;font-size:10px;font-weight:600;padding-top:1px}
+  .ev{display:flex;gap:7px;font-size:11px;line-height:1.45;padding:1px 0}
+  .ev .k{flex:none;width:62px;font-size:9.5px;font-weight:600;padding-top:1px}
   .ev .t{flex:1;color:#c5d1dd}
   .k-arrive{color:var(--y)} .k-admit{color:var(--g)}
   .k-grow{color:var(--p)} .k-generate{color:var(--acc)}
   .k-finish{color:var(--g)} .k-idle{color:#4d5865}
   .k-admit_fail,.k-grow_fail{color:var(--r)}
 
-  /* 指标 */
   .metrics{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;
            background:var(--pnl);border:1px solid var(--line);border-radius:8px;
-           padding:9px 12px}
+           padding:8px 12px}
   .m{text-align:center}
-  .m .v{font-size:16px;font-weight:700;font-variant-numeric:tabular-nums}
-  .m .k{font-size:10px;color:var(--dim);margin-top:1px}
+  .m .v{font-size:15.5px;font-weight:700;font-variant-numeric:tabular-nums}
+  .m .k{font-size:9.5px;color:var(--dim);margin-top:1px}
   .g{color:var(--g)} .r{color:var(--r)} .y{color:var(--y)} .a{color:var(--acc)}
 
-  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;
-          color:var(--dim);margin-top:6px}
-  .legend i{display:inline-block;width:11px;height:11px;border-radius:2px;
-            margin-right:4px;vertical-align:-1px}
+  .legend{display:flex;gap:13px;flex-wrap:wrap;font-size:10px;
+          color:var(--dim);margin-top:5px}
 </style>
 </head>
 <body>
@@ -225,6 +295,7 @@ _T = r"""<!DOCTYPE html>
   <button id="prev">◀</button>
   <button id="next">▶</button>
   <button id="reset">⟲</button>
+  <button id="skip" title="跳到下一个有结构变化（到达/接纳/扩块/完成）的帧">下一个变化 ▷▷</button>
   <input type="range" id="scrub" min="0" max="0" value="0" step="1">
   <span class="step" id="stepbox">0 / 0</span>
   <select id="speed">
@@ -234,6 +305,10 @@ _T = r"""<!DOCTYPE html>
     <option value="200">4×</option>
   </select>
 </div>
+
+<!-- 阶段条 -->
+<div class="stages" id="stages"></div>
+<div class="stgdesc" id="stgdesc"></div>
 
 <!-- ① Scheduler -->
 <div class="panel">
@@ -258,13 +333,12 @@ _T = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- ② 物理块池 -->
+<!-- ② BlockPool -->
 <div class="panel">
   <h2><span class="num">2</span>BlockPool · 物理块池
     <span class="figref">对应论文 Fig 7 底部的 physical blocks</span></h2>
   <div class="note">
-    灰色 = 空闲 · 有颜色 = 被请求占用（同色同请求）· 填充高度 = 已存 token / block_size
-    · 数字 = block_id
+    灰 = 空闲 · 有色 = 被请求占用（同色同请求）· 填充高度 = 已存 token / block_size · 数字 = block_id
   </div>
   <div class="pool" id="pool"></div>
   <div class="legend">
@@ -274,13 +348,12 @@ _T = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- ③ Block Table 翻译（核心） -->
+<!-- ③ Block Table 翻译 -->
 <div class="panel">
   <h2><span class="num">3</span>Block Table Translation
     <span class="figref">对应论文 Fig 6（单请求）与 Fig 7（多请求）</span></h2>
   <div class="note">
-    上排 = 逻辑块（请求视角，连续） · 箭头 = block table · 下排 = 物理块（实际位置，可不连续）
-    · 物理块里的数字 = 已填 token / block_size
+    上排 = 逻辑块（请求视角，连续）· 箭头 = block table · 下排 = 物理块（实际位置，可不连续）
   </div>
   <div id="xtab"></div>
 </div>
@@ -319,12 +392,24 @@ function render() {
   const f = DATA.frames[idx];
   const bs = f.bs;
 
-  /* --- Scheduler 三队列 --- */
+  /* --- 阶段条 --- */
+  document.getElementById("stages").innerHTML = DATA.stages.map((s, i) => {
+    const cls = i === f.stage ? "on" : (i < f.stage ? "done" : "");
+    return `<div class="stg ${cls}">
+      <div class="sn">阶段 ${i + 1}</div>
+      <div class="st">${s.label}</div></div>`;
+  }).join("");
+  const sd = DATA.stages[f.stage];
+  document.getElementById("stgdesc").innerHTML =
+    `<b>${sd.label}</b> — ${sd.desc}` +
+    (f.stage_note ? ` <span class="tighter">${f.stage_note}</span>` : "");
+
+  /* --- Scheduler --- */
   chips(document.getElementById("q-w"), f.waiting, "w", r => `req${r.id}`);
   chips(document.getElementById("q-r"), f.running, "rn", r => `req${r.id}`);
   chips(document.getElementById("q-f"), f.finished, "fn", r => `req${r.id}`);
 
-  /* --- 物理块池 --- */
+  /* --- BlockPool --- */
   document.getElementById("pool").innerHTML = f.blocks.map(b => {
     const c = col(b.owner);
     const ratio = b.ref ? b.tokens / bs : 0;
@@ -337,27 +422,25 @@ function render() {
   document.getElementById("p-run").textContent = f.largest_run;
   document.getElementById("p-top").textContent = f.free_stack.length ? f.free_stack[0] : "-";
 
-  /* --- Block Table 翻译（Fig 6 / Fig 7 风格） --- */
+  /* --- Block Table 翻译 --- */
   const byId = {};
   f.blocks.forEach(b => byId[b.id] = b);
-
   const xtab = document.getElementById("xtab");
   if (!f.tables.length) {
-    xtab.innerHTML = `<div class="xempty">暂无请求持有块</div>`;
+    xtab.innerHTML = `<div class="xempty">暂无请求持有块（${f.stage === 3 ? "全部已完成" : "等待下一个请求"})</div>`;
   } else {
     xtab.innerHTML = f.tables.map(t => {
       const c = col(t.id);
       const n = t.ids.length;
-      const cols = `grid-template-columns:repeat(${n}, 58px);`;
+      const cols = `grid-template-columns:repeat(${n}, 54px);`;
       const lg = t.ids.map((_, i) => `<div class="lb">L${i}</div>`).join("");
       const ar = t.ids.map(() => `<div class="arw">↓</div>`).join("");
       const pg = t.ids.map(pid => {
-        const b = byId[pid] || {tokens:0, ref:0};
+        const b = byId[pid] || {tokens: 0, ref: 0};
         const ratio = b.ref ? b.tokens / bs : 0;
         return `<div class="qb" style="border-color:${c}88;color:${c}">
           <div class="f" style="height:${(ratio*100).toFixed(1)}%;background:${c};opacity:.45"></div>
-          <div class="t">P${pid}·${b.tokens}/${bs}</div>
-        </div>`;
+          <div class="t">P${pid}·${b.tokens}/${bs}</div></div>`;
       }).join("");
       const tok = t.tokens != null ? ` ${t.tokens}/${t.max}` : "";
       return `<div class="xr">
@@ -366,8 +449,7 @@ function render() {
           <div class="grid" style="${cols}">${lg}</div>
           <div class="grid" style="${cols}">${ar}</div>
           <div class="grid" style="${cols}">${pg}</div>
-        </div>
-      </div>`;
+        </div></div>`;
     }).join("");
   }
 
@@ -413,6 +495,19 @@ document.getElementById("next").onclick = () => {
   setPlaying(false); if (idx < DATA.frames.length - 1) { idx++; render(); } };
 document.getElementById("reset").onclick = () => {
   setPlaying(false); idx = 0; render(); };
+
+/* 结构性事件：只有这些发生，画面才有真正变化；
+   其余帧只是 token 计数在涨，可以跳过。 */
+const STRUCTURAL = new Set(["arrive","admit","admit_fail","grow","grow_fail","finish"]);
+document.getElementById("skip").onclick = () => {
+  setPlaying(false);
+  for (let i = idx + 1; i < DATA.frames.length; i++) {
+    if (DATA.frames[i].events.some(e => STRUCTURAL.has(e.kind))) {
+      idx = i; render(); return;
+    }
+  }
+  idx = DATA.frames.length - 1; render();
+};
 document.getElementById("scrub").oninput = e => {
   setPlaying(false); idx = +e.target.value; render(); };
 document.getElementById("speed").onchange = () => {
@@ -433,11 +528,14 @@ render();
 """
 
 
-def write_player_html(frames, path: str, title: str = "", subtitle: str = "") -> str:
+def write_player_html(frames, path: str, title: str = "", subtitle: str = "",
+                      stages: list[dict[str, Any]] | None = None) -> str:
     import pathlib
     html = (_T.replace("__TITLE__", title)
               .replace("__SUBTITLE__", subtitle)
-              .replace("__DATA__", json.dumps({"frames": frames}, ensure_ascii=False)))
+              .replace("__DATA__", json.dumps(
+                  {"frames": frames, "stages": stages or _STAGE_DEFS},
+                  ensure_ascii=False)))
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(html, encoding="utf-8")

@@ -420,6 +420,14 @@ class Engine:
             if not pending and not self.scheduler.running:
                 break
 
+        # 收尾：追加一帧静止画面，让"全部完成"这个阶段在动画里有内容
+        if snapshots:
+            snapshots.append(self._snapshot(
+                snapshots[-1].step + 1,
+                [Event(kind="idle", req_id=None,
+                       text="所有请求已完成，物理块池恢复全空闲")],
+            ))
+
         return snapshots
 
     # ------------------------------------------------------------------
