@@ -230,6 +230,7 @@ class KVCacheManager:
         self.cache: dict[tuple[int, int], int] = {}     # (prefix_id, 逻辑块号) → 物理块
         self.bid_to_key: dict[int, tuple[int, int]] = {}  # 反向索引，释放时用
         self.shared_hits = 0                            # 成功复用的块数
+        self.cows = 0                                   # CoW 复制次数
 
     def blocks_needed(self, num_tokens: int) -> int:
         return math.ceil(num_tokens / self.block_size)
@@ -241,20 +242,31 @@ class KVCacheManager:
         所以可以安全地让多个请求指向同一物理块，无需 CoW。
         """
         events: list[Event] = []
-        n_shared_blocks = min(request.prompt_len, request.shared_prefix_len) \
-            // self.block_size
+        # 覆盖到 ceil(...)：共享前缀末尾那个【未填满的块】也要共享，
+        # 否则 parallel sampling 的分叉点之前无法完全复用。
+        # 共享部分块 → 写入时必须 CoW（见 _update_fill）
+        n_shared_blocks = -(-min(request.prompt_len,
+                                 request.shared_prefix_len) // self.block_size)
         if n_shared_blocks <= 0:
             return events
+
+        # 每块实际共享的 token 数：最后一块可能只共享了一部分
+        shared_len = min(request.prompt_len, request.shared_prefix_len)
 
         reused: list[int] = []
         created: list[int] = []
         for i in range(n_shared_blocks):
+            tokens_in_block = min(self.block_size,
+                                  shared_len - i * self.block_size)
             key = (request.prefix_id, i)
             bid = self.cache.get(key)
             if bid is not None and self.pool.blocks[bid].ref_cnt > 0:
                 # 命中：直接共享，ref_cnt += 1
                 self.pool.incref([bid])
                 self.table.append(request.req_id, bid)
+                # 校正共享块的填充量：共享范围只到 shared_len 为止，
+                # 超出部分属于各请求自己的内容，必须靠 CoW 分开
+                self.pool.blocks[bid].num_tokens = tokens_in_block
                 reused.append(bid)
                 self.shared_hits += 1
             else:
@@ -265,7 +277,7 @@ class KVCacheManager:
                 bid = got[0]
                 self.pool.incref([bid])
                 self.table.append(request.req_id, bid)
-                self.pool.blocks[bid].num_tokens = self.block_size
+                self.pool.blocks[bid].num_tokens = tokens_in_block
                 self.cache[key] = bid
                 self.bid_to_key[bid] = key
                 created.append(bid)
@@ -319,7 +331,7 @@ class KVCacheManager:
                           f"{request.effective_len} token）"),
                     data={"new_blocks": ids},
                 ))
-            self._update_fill(request.req_id, target_tokens)
+            events.extend(self._update_fill(request.req_id, target_tokens))
             return True, [], events
 
         # ---- 分页分配（vLLM）----
@@ -355,14 +367,46 @@ class KVCacheManager:
                       "table": list(self.table.get(request.req_id))},
             ))
 
-        self._update_fill(request.req_id, target_tokens)
+        events.extend(self._update_fill(request.req_id, target_tokens))
         return True, new_ids, events
 
-    def _update_fill(self, req_id: int, target_tokens: int) -> None:
+    def _update_fill(self, req_id: int, target_tokens: int) -> list[Event]:
+        """更新每块的已存 token 数；写入前若块被共享则先 CoW。
+
+        CoW 触发条件：这一块的填充量要变化，但 ref_cnt > 1（有别人在看）。
+        """
+        events: list[Event] = []
         for logical, bid in enumerate(self.table.get(req_id)):
             filled = min(self.block_size,
                          max(0, target_tokens - logical * self.block_size))
-            self.pool.blocks[bid].num_tokens = filled
+            blk = self.pool.blocks[bid]
+
+            if filled != blk.num_tokens and blk.ref_cnt > 1:
+                new_ids = self.pool.get_new_blocks(1)
+                if new_ids is None:
+                    events.append(Event(
+                        kind="cow_fail", req_id=req_id,
+                        text=f"需要 CoW 复制块 P{bid}，但 BlockPool 没有空闲块",
+                    ))
+                    return events
+                nid = new_ids[0]
+                self.pool.blocks[nid].num_tokens = blk.num_tokens
+                self.pool.incref([nid])
+                self.pool.decref([bid])
+                self.table.get(req_id)[logical] = nid
+                self.cows += 1
+                events.append(Event(
+                    kind="cow", req_id=req_id,
+                    text=(f"CoW：req{req_id} 要写 L{logical}，但它与别人共享 "
+                          f"P{bid}（ref_cnt={blk.ref_cnt}）→ 复制到 P{nid}，"
+                          f"改指向新块"),
+                    data={"from": bid, "to": nid},
+                ))
+                bid = nid
+                blk = self.pool.blocks[nid]
+
+            blk.num_tokens = filled
+        return events
 
     def free(self, request: Request, kind: str = "finish",
              note: str = "完成") -> list[Event]:
@@ -662,6 +706,7 @@ class Engine:
             preempt_enabled=self.enable_preemption,
             alloc_mode=self.alloc_mode,
             shared_hits=self.manager.shared_hits,
+            cows=self.manager.cows,
             cached_blocks=len(self.manager.cache),
             preempt_mode=self.preempt_mode,
             total_swapped_tokens=self.total_swapped_tokens,
@@ -698,6 +743,7 @@ class Snapshot:
     alloc_mode: str = "paged"
     shared_hits: int = 0
     cached_blocks: int = 0
+    cows: int = 0
     preempt_mode: str = "recompute"
     total_swapped_tokens: int = 0
     total_lost_tokens: int = 0

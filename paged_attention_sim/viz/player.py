@@ -89,6 +89,7 @@ def _frame(snap: Snapshot) -> dict[str, Any]:
         "events": [{"kind": e.kind, "text": e.text} for e in snap.events],
         "pre": snap.preemptions,
         "hits": snap.shared_hits,
+        "cows": snap.cows,
         "pmode": snap.preempt_mode,
         "swap_tok": snap.total_swapped_tokens,
         "recomp_tok": snap.total_recompute_tokens,
@@ -282,6 +283,7 @@ _T = r"""<!DOCTYPE html>
   .k-finish{color:var(--g)} .k-idle{color:#4d5865}
   .k-admit_fail,.k-grow_fail{color:var(--r)}
   .k-preempt{color:#ff8c42} .k-hold{color:#c9a227} .k-share{color:#4dd8d8}
+  .k-cow{color:#ff8cc8} .k-cow_fail{color:var(--r)}
 
   .metrics{display:grid;grid-template-columns:repeat(7,1fr);gap:8px;
            background:var(--pnl);border:1px solid var(--line);border-radius:8px;
@@ -472,7 +474,8 @@ function render() {
     const lab = {arrive:"到达", admit:"接纳", admit_fail:"分配失败",
                  grow:"扩块", grow_fail:"扩块失败", generate:"生成",
                  finish:"完成", idle:"空转", preempt:"⚡抢占",
-                 hold:"暂停接纳", share:"共享"}[e.kind] || e.kind;
+                 hold:"暂停接纳", share:"共享", cow:"CoW",
+                 cow_fail:"CoW失败"}[e.kind] || e.kind;
     return `<div class="ev"><span class="k k-${e.kind}">${lab}</span>
       <span class="t">${e.text}</span></div>`;
   }).join("");
@@ -533,7 +536,7 @@ document.getElementById("reset").onclick = () => {
 
 /* 结构性事件：只有这些发生，画面才有真正变化；
    其余帧只是 token 计数在涨，可以跳过。 */
-const STRUCTURAL = new Set(["arrive","admit","admit_fail","grow","grow_fail","finish","preempt","share"]);
+const STRUCTURAL = new Set(["arrive","admit","admit_fail","grow","grow_fail","finish","preempt","share","cow"]);
 document.getElementById("skip").onclick = () => {
   setPlaying(false);
   for (let i = idx + 1; i < DATA.frames.length; i++) {

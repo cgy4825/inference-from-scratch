@@ -132,6 +132,16 @@ SCENARIOS: dict[str, Scenario] = {
         arrival_interval=1, shared_prefix_len=32,
         enable_preemption=True,
     ),
+    "prefix_partial": Scenario(
+        name="prefix_partial",
+        description="共享前缀 40 token = 2.5 块，不是 block_size 的整数倍。"
+                    "末尾那个部分块被共享 → 后续请求写它时必须 CoW 复制。"
+                    "对比 prefix（32 token = 2 块整）能看到「命中更多 vs 需要复制」的取舍",
+        num_blocks=24, block_size=16,
+        n_requests=6, prompt_len=48, max_len=96,
+        arrival_interval=1, shared_prefix_len=40,
+        enable_preemption=True,
+    ),
     "noprefix": Scenario(
         name="noprefix",
         description="同上场景但前缀不共享：每个请求自己占 3 块，"
