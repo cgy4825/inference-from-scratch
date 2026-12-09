@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 output/
+
+# 模拟器生成物（HTML 播放器体积较大，但仍提交以便直接查看）
