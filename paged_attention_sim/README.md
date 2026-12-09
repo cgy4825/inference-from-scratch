@@ -116,11 +116,17 @@ paged_attention_sim/
 
 ## 预置场景
 
-| 名称 | 说明 |
-|---|---|
-| `basic` | 6 个请求，prompt 16 token（1 块）→ max_len 64（4 块） |
-| `burst` | 6 个请求同时到达，观察 waiting 队列排队 |
-| `longctx` | 2 个请求、每个需 12 块，观察大请求吃满块池 |
+| 名称 | 说明 | 对应论文 |
+|---|---|---|
+| `basic` | 基础分页，四阶段叙事 | Fig 6 / Fig 7 |
+| `burst` | 同时到达，waiting 排队 | — |
+| `longctx` | 大请求吃满块池 | — |
+| `stress` / `stress_nopreempt` | 抢占开 / 关（后者死锁） | §4.5 |
+| `stress_swap` | 抢占后用 swapping 恢复 | §4.5 / §7.3 |
+| `heavy` | 高压力，频繁抢占 | — |
+| `fig3_contiguous` / `fig3_paged` | 连续分配 vs 分页 | **Fig 3** |
+| `prefix` / `noprefix` | 前缀共享（满块，无 CoW） | **Fig 8** |
+| `prefix_partial` | 共享部分块 → 触发 CoW | Fig 8 分叉 |
 
 **都保证峰值需求 ≤ 容量**——本版还没有抢占，超容量会卡死（见下）。
 
@@ -333,6 +339,7 @@ python -m paged_attention_sim.tests.run_all
 | P0 | 前缀共享：靠 `ref_cnt` + BlockTable 相同块 + CoW（BlockPool 已留出接口） |
 | ~~P1~~ | ~~不变量测试~~ **已完成**，见「测试」小节 |
 | ~~P1~~ | ~~对照真实 vLLM~~ **已完成**，见「测试」小节 |
+| ~~P1~~ | ~~前缀共享 / CoW / Swapping~~ **全部已实现** |
 | P2 | 导出 GIF 供报告使用 |
 
 ### 为什么用 HTML 而不是 GIF
