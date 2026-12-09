@@ -89,6 +89,8 @@ class Request:
     finish_step: int | None = None
     preempt_count: int = 0        # 被抢占次数
     lost_tokens: int = 0          # 因抢占而白算掉的 token 数（重算代价）
+    swapped_tokens: int = 0       # 被换出到 CPU 的 token 数（搬运代价）
+    recompute_tokens: int = 0     # 重新 prefill 的 token 数（prompt + 已生成）
 
     @property
     def num_tokens(self) -> int:
@@ -428,6 +430,7 @@ class Engine:
         max_steps: int = 300,
         enable_preemption: bool = True,
         alloc_mode: str = "paged",
+        preempt_mode: str = "recompute",   # "recompute" | "swap"
     ) -> None:
         self.pool = BlockPool(num_blocks, block_size)
         self.manager = KVCacheManager(self.pool, mode=alloc_mode)
@@ -437,6 +440,9 @@ class Engine:
         self.num_blocks = num_blocks
         self.max_steps = max_steps
         self.enable_preemption = enable_preemption
+        self.preempt_mode = preempt_mode
+        self.total_swapped_tokens = 0     # 累计换出量（token，单向）
+        self.total_recompute_tokens = 0   # 累计重新 prefill 量（token）
 
         # 抢占相关状态
         self.preemptions = 0
@@ -464,12 +470,37 @@ class Engine:
         return max(candidates, key=self._fcfs_key)
 
     def _do_preempt(self, victim: Request) -> list[Event]:
-        """整批换出 + recomputation。"""
-        lost = victim.num_generated
-        events = self.manager.free(victim, kind="preempt",
-                                   note="抢占换出")
-        victim.num_generated = 0
-        victim.lost_tokens += lost
+        """整批换出。恢复方式由 preempt_mode 决定。"""
+        n_tokens = victim.num_tokens
+        self.total_recompute_tokens += n_tokens if self.preempt_mode == "recompute" else 0
+        n_blocks = len(self.manager.table.get(victim.req_id))
+
+        if self.preempt_mode == "swap":
+            # 保留进度，把块"搬到 CPU"
+            events = self.manager.free(victim, kind="preempt",
+                                       note="抢占换出到 CPU")
+            victim.swapped_tokens += n_tokens
+            self.total_swapped_tokens += n_tokens
+            detail = (f"已生成的 {victim.num_generated} 个 token **保留**，"
+                      f"{n_blocks} 块（{n_tokens} token 的 KV）换出到 CPU，"
+                      f"恢复时搬回来接着生成")
+            extra = {"swapped": n_tokens, "blocks": n_blocks}
+        else:
+            # 丢弃进度，恢复时重算
+            lost = victim.num_generated
+            # 真实工作量：恢复时要从 prompt 开始重新 prefill，
+            # 即 prompt + 已生成 = n_tokens 个 token
+            redo = n_tokens
+            events = self.manager.free(victim, kind="preempt",
+                                       note="抢占换出")
+            victim.num_generated = 0
+            victim.lost_tokens += lost
+            victim.recompute_tokens += redo
+            detail = (f"已生成的 {lost} 个 token **作废**，"
+                      f"恢复时需重新 prefill {redo} 个 token"
+                      f"（prompt {victim.prompt_len} + 已生成 {lost}）")
+            extra = {"lost": lost, "redo": redo}
+
         victim.preempt_count += 1
         victim.state = RequestState.PREEMPTED
         self.scheduler.running.remove(victim)
@@ -477,12 +508,12 @@ class Engine:
         self.scheduler.sort_waiting()
         self.preemptions += 1
         self.preempted_pending.add(victim.req_id)
+
         events.append(Event(
             kind="preempt", req_id=victim.req_id,
             text=(f"Scheduler 抢占 req{victim.req_id}（最晚到达，FCFS）："
-                  f"running → waiting；已生成的 {lost} 个 token 作废，"
-                  f"恢复时需重新 prefill"),
-            data={"lost": lost},
+                  f"running → waiting；{detail}"),
+            data=extra,
         ))
         return events
 
@@ -525,7 +556,9 @@ class Engine:
                     r = self.scheduler.waiting[0]
                     if draining and r.req_id not in self.preempted_pending:
                         break          # 队头是新请求，暂停接纳
-                    ok, _new, ev = self.manager.allocate_slots(r, r.prompt_len)
+                    # 用 num_tokens 而不是 prompt_len：
+                    # swap 恢复的请求已经生成过一些 token，需要按当前长度恢复块
+                    ok, _new, ev = self.manager.allocate_slots(r, r.num_tokens)
                     events.extend(ev)
                     if not ok:
                         break            # FCFS：队头阻塞
@@ -630,6 +663,12 @@ class Engine:
             alloc_mode=self.alloc_mode,
             shared_hits=self.manager.shared_hits,
             cached_blocks=len(self.manager.cache),
+            preempt_mode=self.preempt_mode,
+            total_swapped_tokens=self.total_swapped_tokens,
+            total_lost_tokens=sum(r.lost_tokens for r in sch.finished)
+            + sum(r.lost_tokens for r in sch.running)
+            + sum(r.lost_tokens for r in sch.waiting),
+            total_recompute_tokens=self.total_recompute_tokens,
         )
 
 
@@ -659,3 +698,7 @@ class Snapshot:
     alloc_mode: str = "paged"
     shared_hits: int = 0
     cached_blocks: int = 0
+    preempt_mode: str = "recompute"
+    total_swapped_tokens: int = 0
+    total_lost_tokens: int = 0
+    total_recompute_tokens: int = 0

@@ -31,6 +31,7 @@ class Scenario:
     alloc_mode: str = "paged"      # paged（vLLM）| contiguous（现有系统）
     target_ratio: float = 1.0      # target_len = max_len * ratio（<1 就有内部碎片）
     shared_prefix_len: int = 0     # 前多少个 token 在所有请求间相同（前缀共享）
+    preempt_mode: str = "recompute"  # 抢占恢复方式：recompute | swap
 
     @property
     def total_capacity(self) -> int:
@@ -141,6 +142,18 @@ SCENARIOS: dict[str, Scenario] = {
         enable_preemption=True,
     ),
 
+    # ===== 抢占恢复方式对比（§7.3）=====
+    "stress_swap": Scenario(
+        name="stress_swap",
+        description="与 stress 同场景，但抢占后用 swapping 恢复："
+                    "保留已生成的 token，把 KV 块搬到 CPU，恢复时搬回来接着生成。"
+                    "代价是搬运量（往返 2 倍）",
+        num_blocks=24, block_size=16,
+        n_requests=8, prompt_len=16, max_len=64,
+        arrival_interval=1,
+        enable_preemption=True, preempt_mode="swap",
+    ),
+
     "heavy": Scenario(
         name="heavy",
         description="峰值需求 96 块 > 容量 24 块。抢占会很频繁，作废的 token "
@@ -161,6 +174,7 @@ def build(scenario: Scenario) -> tuple[Engine, list]:
         max_steps=2000,
         enable_preemption=scenario.enable_preemption,
         alloc_mode=scenario.alloc_mode,
+        preempt_mode=scenario.preempt_mode,
     )
     snaps = engine.run(scenario.make_requests())
     return engine, snaps

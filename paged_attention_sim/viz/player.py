@@ -89,6 +89,9 @@ def _frame(snap: Snapshot) -> dict[str, Any]:
         "events": [{"kind": e.kind, "text": e.text} for e in snap.events],
         "pre": snap.preemptions,
         "hits": snap.shared_hits,
+        "pmode": snap.preempt_mode,
+        "swap_tok": snap.total_swapped_tokens,
+        "recomp_tok": snap.total_recompute_tokens,
         "cached": snap.cached_blocks,
         "pending": snap.preempted_pending,
         "lost": sum(r.get("preempted", 0) for r in snap.finished),
@@ -379,7 +382,7 @@ _T = r"""<!DOCTYPE html>
   <div class="m"><div class="v g" id="m-used">0</div><div class="k">已存 token</div></div>
   <div class="m"><div class="v" id="m-free">0</div><div class="k">空闲块</div></div>
   <div class="m"><div class="v" id="m-cap" style="color:#4dd8d8">0</div>
-    <div class="k">前缀共享命中</div></div>
+    <div class="k" id="m-cap-k">前缀共享命中</div></div>
   <div class="m"><div class="v" id="m-pre" style="color:#ff8c42">0</div>
     <div class="k">抢占次数</div></div>
 </div>
@@ -481,7 +484,24 @@ function render() {
   document.getElementById("m-frag").textContent = m.frag;
   document.getElementById("m-used").textContent = m.used;
   document.getElementById("m-free").textContent = m.free;
-  document.getElementById("m-cap").textContent = f.hits || 0;
+  // 有抢占发生时，这个格子改显"恢复代价"（按恢复方式区分口径）
+  const capEl = document.getElementById("m-cap");
+  const capK = document.getElementById("m-cap-k");
+  if (f.pre > 0) {
+    if (f.pmode === "swap") {
+      capEl.textContent = (f.swap_tok || 0) * 2;
+      capEl.style.color = "#b78cff";
+      capK.textContent = "换出搬运 token（往返）";
+    } else {
+      capEl.textContent = f.recomp_tok || 0;
+      capEl.style.color = "#ff8c42";
+      capK.textContent = "重新 prefill token";
+    }
+  } else {
+    capEl.textContent = f.hits || 0;
+    capEl.style.color = "#4dd8d8";
+    capK.textContent = "前缀共享命中";
+  }
   const preEl = document.getElementById("m-pre");
   preEl.textContent = f.pre || 0;
   preEl.style.color = f.pre ? "#ff8c42" : "#7d8b9a";

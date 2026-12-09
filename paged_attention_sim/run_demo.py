@@ -64,10 +64,14 @@ def main() -> None:
           f"{[r.req_id for r in engine.scheduler.finished]}")
     print(f"最终空闲块 {engine.pool.num_free} / {sc.num_blocks}")
     if engine.preemptions:
-        lost = sum(r.lost_tokens for r in engine.scheduler.finished) + \
-               sum(r.lost_tokens for r in engine.scheduler.running)
-        print(f"抢占 {engine.preemptions} 次，累计作废 "
-              f"{lost} 个 token（重算代价）")
+        print(f"抢占 {engine.preemptions} 次，恢复方式 = "
+              f"{engine.preempt_mode}")
+        if engine.preempt_mode == "swap":
+            print(f"  换出搬运 {engine.total_swapped_tokens} token（单向）；"
+                  f"往返合计 {engine.total_swapped_tokens * 2} token")
+        else:
+            print(f"  重新 prefill {engine.total_recompute_tokens} token"
+                  f"（prompt + 已生成）")
 
     if args.print_trace:
         print()
