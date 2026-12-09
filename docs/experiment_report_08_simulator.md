@@ -532,8 +532,33 @@ req2 → [23, 22, 17, 16]           ← 后面的块各自独立
 
 **这个数字对得上，说明模拟器的块计算与 vLLM 一致。**
 
-> [!todo] 待做
-> 这个校验只是算术，还没写成自动化测试。下一步可以加进单元测试。
+**✅ 已实现为自动化测试**（`paged_attention_sim/tests/test_against_vllm.py`）：
+
+```
+校验 1  每 token 字节数（反推 vs 公式）
+        RTX 4080: 22.73 GiB / 851,072 = 28,677 B/token，与公式差 0.017% ✅
+        RTX 4090: 36.18 GiB / 1,354,976 = 28,671 B/token，与公式差 0.005% ✅
+
+校验 2  并发上限 = 总 token / max_model_len
+        851,072 / 32,768 = 25.9727，vLLM 日志报 25.97 ✅
+
+校验 3  一个物理块的字节数
+        16 × 28,672 = 458,752 B = 448 KiB ✅
+
+校验 4  模拟器自身的并发上限
+        块池 256 块 / 每请求最终 65 块 = 3，实测峰值 3 ✅
+```
+
+> [!important] 校验 4 发现的一个知识点
+> **第一版校验用 prompt 长度算预期（得到 4），实测只有 3。**
+>
+> 原因：**vLLM 的 `Maximum concurrency for N tokens per request`
+> 用的是 `max_model_len`（请求最终占满），不是 prompt 长度。**
+>
+> 请求接纳后立刻要第 65 块（prompt 1024 已填满 64 块），把预留空间吃掉了。
+>
+> **这解释了 vLLM 为什么报的是"最坏情况"下的并发——它的分母是最终长度。**
+> 实际服务中如果请求平均只用一半长度，真实并发能翻倍。
 
 ---
 
@@ -546,29 +571,39 @@ req2 → [23, 22, 17, 16]           ← 后面的块各自独立
 | **3** | **没有模拟计算时间** | 所有步等时，看不出"抢占导致的延迟惩罚" | 给每步按 token 数加权 |
 | **4** | **Swapping 未实现** | 只做了 recomputation | 加 CPU 侧块池 + 换出换入 |
 | **5** | **无 GUI 后端** | 只能输出 HTML，不能开窗口 | 装 PyQt 或用 WebAgg |
-| **6** | **未做不变量测试** | 正确性只靠人工看图 | 加每步断言 `空闲 + 已分配 == 总数` |
+| ~~6~~ | ~~未做不变量测试~~ **已补** | 见 §10.1 | — |
 
-## 10.1 最重要的一条：没有不变量测试
+## 10.1 已解决：不变量测试已实现
 
-**目前模拟器的正确性依赖"看动画对不对"，这不够。**
+**初版报告写这条时，模拟器的正确性只靠"看动画对不对"。现已补上两组测试。**
 
-**应该加的最小测试集：**
+**检查的 7 条不变量（每一场景的每一步）：**
 
-```python
-def test_invariants(snaps):
-    for s in snaps:
-        assert s.num_free + s.allocated_blocks == s.num_blocks
-        assert s.used_tokens <= s.allocated_blocks * s.block_size
-        assert all(b.ref >= 0 for b in s.blocks)
+| # | 不变量 | 能抓出什么问题 |
+|---|---|---|
+| 1 | `空闲块 + 已分配块 == 总块数` | 块泄漏或重复分配 |
+| 2 | `已存 token <= 已分配块容量` | 块表长度算错 |
+| 3 | 每块 `ref_cnt >= 0` | 引用计数多减 |
+| 4 | `ref>0` 的块数 == 已分配块数 | ref_cnt 与分配状态不一致 |
+| 5 | **每块 ref_cnt == 有多少块表指向它** | **引用计数泄漏** |
+| 6 | 块表长度与序列长度匹配 | 分页/连续两种模式的块数计算 |
+| 7 | 全部完成后所有块都归还 | 释放路径漏块 |
 
-def test_all_blocks_freed_at_end(snaps):
-    assert snaps[-1].num_free == snaps[0] + 0 or snaps[-1].num_free == snaps[-1].num_blocks
+**结果：**
 
-def test_no_preempt_preempts_zero(snaps):
-    assert all(s.preemptions == 0 for s in snaps)  # enable_preemption=False 时
+```
+场景                  步数   完成   抢占   错误
+basic                 59     6     0     0
+stress                97     8     6     0
+heavy                193    24    36     0
+prefix               178    12    16     0
+stress_nopreempt    2001     0     0     0
+...
+✅ 全部通过（10 个场景，0 处违反）
 ```
 
-**这是下一步的 P0。**
+**第 5 条最关键** —— 它逐步验证了引用计数与块表引用次数一致，
+这是前缀共享最容易出错的地方（多减一次会让块被提前回收，少减一次会让块泄漏）。
 
 ---
 
@@ -644,6 +679,9 @@ python -m paged_attention_sim.run_demo --scenario noprefix
 
 # 终端打印数据流
 python -m paged_attention_sim.run_demo --scenario basic --print-trace
+
+# 跑全部测试（不变量 + 真机数据校验）
+python -m paged_attention_sim.tests.run_all
 ```
 
 ## 12.3 全部场景一览
