@@ -49,7 +49,8 @@ _STAGE_DEFS = [
     {
         "label": "释放期",
         "desc": "先到的请求陆续完成，KVCacheManager.free() 把块还给 BlockPool，"
-                "空出来的块立刻能被 waiting 队列里的请求用上。",
+                "空出来的块立刻能被 waiting 队列里的请求用上。"
+                "如果出现过抢占，这里也能看到被抢占的请求重新 prefill。",
     },
     {
         "label": "已清空",
@@ -86,6 +87,9 @@ def _frame(snap: Snapshot) -> dict[str, Any]:
         "running": snap.running,
         "finished": snap.finished,
         "events": [{"kind": e.kind, "text": e.text} for e in snap.events],
+        "pre": snap.preemptions,
+        "pending": snap.preempted_pending,
+        "lost": sum(r.get("preempted", 0) for r in snap.finished),
         "m": {
             "util": snap.utilization,
             "alloc": snap.allocated_blocks,
@@ -272,8 +276,9 @@ _T = r"""<!DOCTYPE html>
   .k-grow{color:var(--p)} .k-generate{color:var(--acc)}
   .k-finish{color:var(--g)} .k-idle{color:#4d5865}
   .k-admit_fail,.k-grow_fail{color:var(--r)}
+  .k-preempt{color:#ff8c42} .k-hold{color:#c9a227}
 
-  .metrics{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;
+  .metrics{display:grid;grid-template-columns:repeat(7,1fr);gap:8px;
            background:var(--pnl);border:1px solid var(--line);border-radius:8px;
            padding:8px 12px}
   .m{text-align:center}
@@ -372,6 +377,8 @@ _T = r"""<!DOCTYPE html>
   <div class="m"><div class="v g" id="m-used">0</div><div class="k">已存 token</div></div>
   <div class="m"><div class="v" id="m-free">0</div><div class="k">空闲块</div></div>
   <div class="m"><div class="v" id="m-cap">0</div><div class="k">总容量(token)</div></div>
+  <div class="m"><div class="v" id="m-pre" style="color:#ff8c42">0</div>
+    <div class="k">抢占次数</div></div>
 </div>
 
 <script>
@@ -457,7 +464,8 @@ function render() {
   document.getElementById("events").innerHTML = f.events.map(e => {
     const lab = {arrive:"到达", admit:"接纳", admit_fail:"分配失败",
                  grow:"扩块", grow_fail:"扩块失败", generate:"生成",
-                 finish:"完成", idle:"空转"}[e.kind] || e.kind;
+                 finish:"完成", idle:"空转", preempt:"⚡抢占",
+                 hold:"暂停接纳"}[e.kind] || e.kind;
     return `<div class="ev"><span class="k k-${e.kind}">${lab}</span>
       <span class="t">${e.text}</span></div>`;
   }).join("");
@@ -470,6 +478,9 @@ function render() {
   document.getElementById("m-used").textContent = m.used;
   document.getElementById("m-free").textContent = m.free;
   document.getElementById("m-cap").textContent = m.cap;
+  const preEl = document.getElementById("m-pre");
+  preEl.textContent = f.pre || 0;
+  preEl.style.color = f.pre ? "#ff8c42" : "#7d8b9a";
 
   document.getElementById("scrub").value = idx;
   document.getElementById("stepbox").textContent =
@@ -498,7 +509,7 @@ document.getElementById("reset").onclick = () => {
 
 /* 结构性事件：只有这些发生，画面才有真正变化；
    其余帧只是 token 计数在涨，可以跳过。 */
-const STRUCTURAL = new Set(["arrive","admit","admit_fail","grow","grow_fail","finish"]);
+const STRUCTURAL = new Set(["arrive","admit","admit_fail","grow","grow_fail","finish","preempt"]);
 document.getElementById("skip").onclick = () => {
   setPlaying(false);
   for (let i = idx + 1; i < DATA.frames.length; i++) {

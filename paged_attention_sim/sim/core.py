@@ -4,15 +4,10 @@
 -----------------------------------------------
 ::
 
-    Scheduler          调度器：waiting / running / finished 三个队列，
-                       每轮决定接纳谁、谁生成 token
-
-    KVCacheManager     KV Cache 管理器：为请求申请块、记录它占了多少块、
-                       释放时归还；维护引用计数
-
-    BlockPool          物理块池：一堆等大的 block，管理空闲块
-
-    BlockTable         块表：每个请求一张「逻辑块序号 → 物理块号」的映射
+    Scheduler          调度器：waiting / running / finished 三个队列，FCFS
+    KVCacheManager     KV Cache 管理器：申请块、维护映射与引用计数、释放
+    BlockPool          物理块池：等大的 block，管理空闲栈
+    BlockTable         块表：逻辑块序号 → 物理块号
 
 一次请求的生命周期
 ------------------
@@ -25,11 +20,19 @@
     3) 逐 token   每轮 decode：需要的块数增加时才再申请 1 块
     4) 完成        KVCacheManager.free(req) → BlockPool 收回 → BlockTable 删除
 
-每一步都产生一组 ``Event``，记录"谁调用了谁、发生了什么"，
-供可视化展示数据流。
+抢占（§4.5）
+-----------
+块不够时，按 FCFS 抢占**最晚到达**的请求：
 
-设计约束
---------
+- **all-or-nothing**：整批释放它占的全部块
+- **recomputation**：``num_generated`` 归零，恢复时重新 prefill（§7.3 说它通常比
+  swapping 更优：开销不随块大小变化，最多只有 swapping 的 20%）
+- **停止接纳新请求**：``preempted_pending`` 非空期间不再接纳新到达的请求，
+  直到被抢占的序列全部完成。这是论文的防抖与防饥饿策略。
+
+**防活锁的设计**：只抢占比自己**更晚到达**的请求。这样更早的请求一定有进展，
+而最晚的请求会被反复抢占直到前面的完成——正是论文描述的行为。
+
 本模块不导入任何绘图库，只输出 ``Snapshot`` / ``Event``。
 """
 
@@ -42,7 +45,7 @@ from typing import Any
 
 
 # ===========================================================================
-# 基础数据结构
+# 基础结构
 # ===========================================================================
 
 
@@ -50,6 +53,7 @@ class RequestState(Enum):
     WAITING = "waiting"
     RUNNING = "running"
     FINISHED = "finished"
+    PREEMPTED = "preempted"
 
 
 @dataclass
@@ -57,8 +61,8 @@ class Block:
     """一个物理块。"""
 
     block_id: int
-    ref_cnt: int = 0        # 被多少个请求的 block table 指向（0 = 空闲）
-    num_tokens: int = 0     # 块内已存了多少 token（<= block_size）
+    ref_cnt: int = 0          # 被多少个请求的 block table 指向（0 = 空闲）
+    num_tokens: int = 0       # 块内已存 token 数（<= block_size）
 
     @property
     def is_free(self) -> bool:
@@ -71,16 +75,16 @@ class Block:
 
 @dataclass
 class Request:
-    """一个推理请求。"""
-
     req_id: int
     arrival_step: int
-    prompt_len: int       # 输入 token 数
-    max_len: int          # prompt + 最大输出 token 数
+    prompt_len: int
+    max_len: int
 
     state: RequestState = RequestState.WAITING
     num_generated: int = 0
     finish_step: int | None = None
+    preempt_count: int = 0        # 被抢占次数
+    lost_tokens: int = 0          # 因抢占而白算掉的 token 数（重算代价）
 
     @property
     def num_tokens(self) -> int:
@@ -91,66 +95,39 @@ class Request:
         return self.num_tokens >= self.max_len
 
 
-# ===========================================================================
-# 事件：记录数据流
-# ===========================================================================
-
-
 @dataclass
 class Event:
-    """一步之内发生的一件事，用于在可视化里显示"数据流"。
-
-    ``kind`` 的取值：
-      - ``arrive``      请求到达，进入 waiting 队列
-      - ``admit``       调度器接纳请求，KVCacheManager 成功分配到块
-      - ``admit_fail``  KVCacheManager 分配失败，请求留在 waiting
-      - ``generate``    该请求这一步生成了 1 个 token（可能顺带申请了新块）
-      - ``grow``        生成时因为需要新块而调用了 get_new_blocks
-      - ``grow_fail``   生成时需要新块但池里没有
-      - ``finish``      请求完成，块被归还
-      - ``idle``        没有请求在跑
-    """
+    """一步之内发生的一件事。"""
 
     kind: str
     req_id: int | None
-    text: str                    # 人类可读的一句话
+    text: str
     data: dict[str, Any] = field(default_factory=dict)
 
 
 # ===========================================================================
-# BlockPool：物理块池
+# BlockPool
 # ===========================================================================
 
 
 class BlockPool:
-    """物理块池。
-
-    空闲块用「栈」管理（LIFO）。真实 vLLM 用双向链表做 LRU，
-    但本版没有前缀复用，栈已经够用，而且更容易看懂。
-    """
+    """物理块池。空闲块用栈管理（LIFO）。"""
 
     def __init__(self, num_blocks: int, block_size: int) -> None:
         self.block_size = block_size
         self.num_blocks = num_blocks
         self.blocks = [Block(i) for i in range(num_blocks)]
-        # 空闲块栈：从尾部 pop 分配，push 归还
         self.free_stack: list[int] = list(range(num_blocks))
 
-    # --- 分配 / 释放 ---
-
     def get_new_blocks(self, n: int) -> list[int] | None:
-        """申请 n 个空闲块。不够就返回 None（不做部分分配）。"""
         if len(self.free_stack) < n:
             return None
         return [self.free_stack.pop() for _ in range(n)]
 
     def free_blocks(self, ids: list[int]) -> None:
-        """归还块。"""
         for bid in ids:
             self.blocks[bid].reset()
             self.free_stack.append(bid)
-
-    # --- 引用计数（为前缀共享预留，本版恒为 1）---
 
     def incref(self, ids: list[int]) -> None:
         for bid in ids:
@@ -160,15 +137,12 @@ class BlockPool:
         for bid in ids:
             self.blocks[bid].ref_cnt = max(0, self.blocks[bid].ref_cnt - 1)
 
-    # --- 统计 ---
-
     @property
     def num_free(self) -> int:
         return len(self.free_stack)
 
     @property
     def largest_free_run(self) -> int:
-        """最长连续空闲块数（按 block_id 连续）。这是外部碎片的度量。"""
         best = cur = 0
         for b in self.blocks:
             if b.is_free:
@@ -180,22 +154,15 @@ class BlockPool:
 
 
 # ===========================================================================
-# BlockTable：逻辑块 → 物理块
+# BlockTable
 # ===========================================================================
 
 
 class BlockTable:
-    """每个请求一张表：逻辑块序号 → 物理块号。
-
-    这就是 PagedAttention 的核心——模型看到的逻辑块是连续的，
-    实际物理块可以不连续，靠这张表翻译。
-    """
+    """每请求一张表：逻辑块序号 → 物理块号。"""
 
     def __init__(self) -> None:
         self.tables: dict[int, list[int]] = {}
-
-    def create(self, req_id: int) -> None:
-        self.tables[req_id] = []
 
     def append(self, req_id: int, physical_id: int) -> None:
         self.tables.setdefault(req_id, []).append(physical_id)
@@ -211,12 +178,12 @@ class BlockTable:
 
 
 # ===========================================================================
-# KVCacheManager：块分配与释放
+# KVCacheManager
 # ===========================================================================
 
 
 class KVCacheManager:
-    """管理"请求需要多少块"与"池里有多少块"之间的关系。"""
+    """管理"请求需要多少块"与"池里有多少块"。"""
 
     def __init__(self, pool: BlockPool) -> None:
         self.pool = pool
@@ -229,10 +196,7 @@ class KVCacheManager:
     def allocate_slots(
         self, request: Request, target_tokens: int
     ) -> tuple[bool, list[int], list[Event]]:
-        """确保请求有足够块容纳 ``target_tokens``。
-
-        返回 (是否成功, 本次新申请的块号列表, 相关事件)。
-        """
+        """确保请求有足够块容纳 target_tokens。"""
         events: list[Event] = []
         need = self.blocks_needed(target_tokens)
         have = self.table.num_blocks(request.req_id)
@@ -245,7 +209,7 @@ class KVCacheManager:
                     kind="grow_fail" if have else "admit_fail",
                     req_id=request.req_id,
                     text=(f"KVCacheManager 需要 {need - have} 个新块，"
-                          f"但 BlockPool 只剩 {self.pool.num_free} 个空闲块 → 分配失败"),
+                          f"但 BlockPool 只剩 {self.pool.num_free} 个空闲块 → 失败"),
                     data={"need": need - have, "free": self.pool.num_free},
                 ))
                 return False, [], events
@@ -258,8 +222,7 @@ class KVCacheManager:
                 kind="grow" if have else "admit",
                 req_id=request.req_id,
                 text=(f"BlockPool.get_new_blocks({need - have}) → 物理块 {ids}；"
-                      f"BlockTable[{request.req_id}] 现指向 "
-                      f"{self.table.get(request.req_id)}"),
+                      f"BlockTable[{request.req_id}] → {self.table.get(request.req_id)}"),
                 data={"new_blocks": ids,
                       "table": list(self.table.get(request.req_id))},
             ))
@@ -268,25 +231,24 @@ class KVCacheManager:
         return True, new_ids, events
 
     def _update_fill(self, req_id: int, target_tokens: int) -> None:
-        """更新每块里已存了多少 token（前面的块满，最后一块可能不满）。"""
         for logical, bid in enumerate(self.table.get(req_id)):
             filled = min(self.block_size,
                          max(0, target_tokens - logical * self.block_size))
             self.pool.blocks[bid].num_tokens = filled
 
-    def free(self, request: Request) -> list[Event]:
-        """释放请求占用的全部块。"""
+    def free(self, request: Request, kind: str = "finish",
+             note: str = "完成") -> list[Event]:
+        """释放请求占用的全部块。``kind`` 用于区分正常完成与抢占。"""
         ids = list(self.table.get(request.req_id))
         self.pool.decref(ids)
-        # 引用计数归零的块才真正归还
         released = [b for b in ids if self.pool.blocks[b].ref_cnt == 0]
         self.pool.free_blocks(released)
         self.table.drop(request.req_id)
         return [Event(
-            kind="finish",
+            kind=kind,
             req_id=request.req_id,
-            text=(f"KVCacheManager.free(req{request.req_id}) → 归还块 {ids}"
-                  f"（其中 {len(released)} 个 ref_cnt 归零，回到空闲栈）"),
+            text=(f"{note}：KVCacheManager.free(req{request.req_id}) → 归还块 {ids}"
+                  f"（{len(released)} 个 ref_cnt 归零，回到空闲栈）"),
             data={"freed": ids, "released": released},
         )]
 
@@ -299,23 +261,16 @@ class KVCacheManager:
         return sum(1 for b in self.pool.blocks if not b.is_free)
 
     def internal_frag(self) -> int:
-        """已分配的块里，空着没用的 token 槽位数。"""
         return self.allocated_blocks() * self.block_size - self.used_tokens()
 
 
 # ===========================================================================
-# Scheduler：三个队列
+# Scheduler
 # ===========================================================================
 
 
 class Scheduler:
-    """FCFS 调度器（与论文 §4.5 一致）。
-
-    队列语义：
-      waiting  已到达但还没拿到空间的请求，按到达顺序（FCFS）
-      running  正在生成
-      finished 已完成
-    """
+    """FCFS 调度器。"""
 
     def __init__(self, max_running: int = 32) -> None:
         self.max_running = max_running
@@ -323,21 +278,24 @@ class Scheduler:
         self.running: list[Request] = []
         self.finished: list[Request] = []
 
+    def sort_waiting(self) -> None:
+        """保持 FCFS 顺序。"""
+        self.waiting.sort(key=lambda r: (r.arrival_step, r.req_id))
+
 
 # ===========================================================================
-# Engine：把四个组件串起来
+# Engine
 # ===========================================================================
 
 
 class Engine:
-    """一步一轮的引擎。每一步做四件事，每一步产出一组 Event。"""
-
     def __init__(
         self,
         num_blocks: int = 24,
         block_size: int = 16,
         max_running: int = 32,
-        max_steps: int = 200,
+        max_steps: int = 300,
+        enable_preemption: bool = True,
     ) -> None:
         self.pool = BlockPool(num_blocks, block_size)
         self.manager = KVCacheManager(self.pool)
@@ -345,17 +303,66 @@ class Engine:
         self.block_size = block_size
         self.num_blocks = num_blocks
         self.max_steps = max_steps
+        self.enable_preemption = enable_preemption
+
+        # 抢占相关状态
+        self.preemptions = 0
+        self.preempted_pending: set[int] = set()
+
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fcfs_key(r: Request) -> tuple[int, int]:
+        """FCFS 顺序：先比到达时刻，再比 id（同一时刻到达时按提交顺序）。"""
+        return (r.arrival_step, r.req_id)
+
+    def _pick_victim(self, requester: Request) -> Request | None:
+        """按 FCFS 选受害者：排在自己后面的（更晚到达 / 同刻但 id 更大）中最靠后那个。
+
+        这条限制保证排在前面的请求一定有进展，不会出现 A 抢 B、B 抢 A 的活锁。
+        """
+        mine = self._fcfs_key(requester)
+        candidates = [
+            v for v in self.scheduler.running
+            if v is not requester and self._fcfs_key(v) > mine
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=self._fcfs_key)
+
+    def _do_preempt(self, victim: Request) -> list[Event]:
+        """整批换出 + recomputation。"""
+        lost = victim.num_generated
+        events = self.manager.free(victim, kind="preempt",
+                                   note="抢占换出")
+        victim.num_generated = 0
+        victim.lost_tokens += lost
+        victim.preempt_count += 1
+        victim.state = RequestState.PREEMPTED
+        self.scheduler.running.remove(victim)
+        self.scheduler.waiting.append(victim)
+        self.scheduler.sort_waiting()
+        self.preemptions += 1
+        self.preempted_pending.add(victim.req_id)
+        events.append(Event(
+            kind="preempt", req_id=victim.req_id,
+            text=(f"Scheduler 抢占 req{victim.req_id}（最晚到达，FCFS）："
+                  f"running → waiting；已生成的 {lost} 个 token 作废，"
+                  f"恢复时需重新 prefill"),
+            data={"lost": lost},
+        ))
+        return events
 
     # ------------------------------------------------------------------
 
     def run(self, requests: list[Request]) -> list[Snapshot]:
-        pending = sorted(requests, key=lambda r: r.arrival_step)
+        pending = sorted(requests, key=lambda r: (r.arrival_step, r.req_id))
         snapshots: list[Snapshot] = []
 
         for step in range(self.max_steps):
             events: list[Event] = []
 
-            # --- 1. 到达 → 进 waiting ---
+            # --- 1. 到达 ---
             for r in list(pending):
                 if r.arrival_step <= step:
                     r.state = RequestState.WAITING
@@ -363,46 +370,66 @@ class Engine:
                     pending.remove(r)
                     events.append(Event(
                         kind="arrive", req_id=r.req_id,
-                        text=(f"req{r.req_id} 到达 "
-                              f"(prompt={r.prompt_len}, max_len={r.max_len}) "
-                              f"→ Scheduler.waiting"),
+                        text=(f"req{r.req_id} 到达 (prompt={r.prompt_len}, "
+                              f"max_len={r.max_len}) → Scheduler.waiting"),
                     ))
+            if self.scheduler.waiting:
+                self.scheduler.sort_waiting()
 
-            # --- 2. FCFS 接纳：队头分不到空间就停（不跳过）---
-            while (self.scheduler.waiting
-                   and len(self.scheduler.running) < self.scheduler.max_running):
-                r = self.scheduler.waiting[0]
-                ok, _new, ev = self.manager.allocate_slots(r, r.prompt_len)
-                if not ok:
-                    events.extend(ev)
-                    break          # FCFS：队头阻塞，后面的也不处理
-                events.extend(ev)
-                r.state = RequestState.RUNNING
-                self.scheduler.waiting.pop(0)
-                self.scheduler.running.append(r)
+            # --- 2. 接纳（draining 期间不接纳新请求，论文 §4.5）---
+            draining = bool(self.preempted_pending)
+            if draining and self.scheduler.waiting:
                 events.append(Event(
-                    kind="admit", req_id=r.req_id,
-                    text=(f"Scheduler 接纳 req{r.req_id}："
-                          f"waiting → running"),
+                    kind="hold", req_id=None,
+                    text=(f"存在被抢占未完成的请求 "
+                          f"{sorted(self.preempted_pending)} → 暂停接纳新请求"),
                 ))
+            # draining 期间：只挡【新到达】的请求，被抢占的必须允许恢复，
+            # 否则它们永远回不来（论文的原意是"暂停接纳新请求"，不是"冻结所有人"）
+            if True:
+                while (self.scheduler.waiting
+                       and len(self.scheduler.running) < self.scheduler.max_running):
+                    r = self.scheduler.waiting[0]
+                    if draining and r.req_id not in self.preempted_pending:
+                        break          # 队头是新请求，暂停接纳
+                    ok, _new, ev = self.manager.allocate_slots(r, r.prompt_len)
+                    events.extend(ev)
+                    if not ok:
+                        break            # FCFS：队头阻塞
+                    r.state = RequestState.RUNNING
+                    self.scheduler.waiting.pop(0)
+                    self.scheduler.running.append(r)
+                    events.append(Event(
+                        kind="admit", req_id=r.req_id,
+                        text=f"Scheduler 接纳 req{r.req_id}：waiting → running",
+                    ))
 
             # --- 3. 每个 running 请求生成 1 token ---
             for r in list(self.scheduler.running):
-                ok, new_ids, ev = self.manager.allocate_slots(
-                    r, r.num_tokens + 1)
-                if not ok:
-                    events.extend(ev)
-                    continue       # 本步这个请求生成失败
+                ok, new_ids, ev = self.manager.allocate_slots(r, r.num_tokens + 1)
                 events.extend(ev)
+
+                if not ok and self.enable_preemption:
+                    victim = self._pick_victim(r)
+                    if victim is not None:
+                        events.extend(self._do_preempt(victim))
+                        # 腾出空间后重试
+                        ok, new_ids, ev2 = self.manager.allocate_slots(
+                            r, r.num_tokens + 1)
+                        events.extend(ev2)
+
+                if not ok:
+                    continue
+
                 r.num_generated += 1
                 events.append(Event(
                     kind="generate", req_id=r.req_id,
                     text=(f"req{r.req_id} 生成第 {r.num_generated} 个 token"
-                          f"（序列长度 {r.num_tokens}/{r.max_len}）"
+                          f"（{r.num_tokens}/{r.max_len}）"
                           + (f"，顺带申请新块 {new_ids}" if new_ids else "")),
                 ))
 
-            # --- 4. 完成检测 → 释放 ---
+            # --- 4. 完成 ---
             for r in list(self.scheduler.running):
                 if r.is_done:
                     r.state = RequestState.FINISHED
@@ -410,33 +437,31 @@ class Engine:
                     events.extend(self.manager.free(r))
                     self.scheduler.running.remove(r)
                     self.scheduler.finished.append(r)
+                    self.preempted_pending.discard(r.req_id)
 
             if not events:
-                events.append(Event(kind="idle", req_id=None,
-                                    text="无请求在跑（空转）"))
+                events.append(Event(kind="idle", req_id=None, text="无请求在跑（空转）"))
 
             snapshots.append(self._snapshot(step, events))
 
-            if not pending and not self.scheduler.running:
+            # waiting 非空时不能结束：可能是 draining 挡住了，或暂时没空间
+            if (not pending and not self.scheduler.running
+                    and not self.scheduler.waiting):
                 break
 
-        # 收尾：追加一帧静止画面，让"全部完成"这个阶段在动画里有内容
+        # 收尾帧：让"全部完成"阶段在动画里有内容
         if snapshots:
             snapshots.append(self._snapshot(
                 snapshots[-1].step + 1,
                 [Event(kind="idle", req_id=None,
                        text="所有请求已完成，物理块池恢复全空闲")],
             ))
-
         return snapshots
 
     # ------------------------------------------------------------------
 
     def _snapshot(self, step: int, events: list[Event]) -> Snapshot:
-        pool = self.pool
-        mgr = self.manager
-        sch = self.scheduler
-
+        pool, mgr, sch = self.pool, self.manager, self.scheduler
         total_cap = self.num_blocks * self.block_size
         used = mgr.used_tokens()
         alloc_blocks = mgr.allocated_blocks()
@@ -447,71 +472,50 @@ class Engine:
             block_size=self.block_size,
             num_blocks=self.num_blocks,
             total_capacity=total_cap,
-            # BlockPool 视角
-            blocks=[
-                {"id": b.block_id, "ref": b.ref_cnt, "tokens": b.num_tokens}
-                for b in pool.blocks
-            ],
-            free_stack=list(reversed(pool.free_stack)),   # 栈顶在前，便于显示
+            blocks=[{"id": b.block_id, "ref": b.ref_cnt, "tokens": b.num_tokens}
+                    for b in pool.blocks],
+            free_stack=list(reversed(pool.free_stack)),
             num_free=pool.num_free,
             largest_free_run=pool.largest_free_run,
-            # BlockTable 视角
             tables={rid: list(ids) for rid, ids in mgr.table.tables.items()},
-            # Scheduler 视角
-            waiting=[
-                {"id": r.req_id, "prompt": r.prompt_len, "max": r.max_len}
-                for r in sch.waiting
-            ],
-            running=[
-                {"id": r.req_id, "tokens": r.num_tokens, "max": r.max_len}
-                for r in sch.running
-            ],
-            finished=[
-                {"id": r.req_id, "finish": r.finish_step}
-                for r in sch.finished
-            ],
-            # 指标
+            waiting=[{"id": r.req_id, "prompt": r.prompt_len, "max": r.max_len}
+                     for r in sch.waiting],
+            running=[{"id": r.req_id, "tokens": r.num_tokens, "max": r.max_len}
+                     for r in sch.running],
+            finished=[{"id": r.req_id, "finish": r.finish_step,
+                       "preempted": r.preempt_count}
+                      for r in sch.finished],
             used_tokens=used,
             allocated_blocks=alloc_blocks,
             allocated_capacity=alloc_blocks * self.block_size,
             internal_frag=mgr.internal_frag(),
             utilization=used / total_cap if total_cap else 0.0,
+            preemptions=self.preemptions,
+            preempted_pending=sorted(self.preempted_pending),
+            preempt_enabled=self.enable_preemption,
         )
-
-
-# ===========================================================================
-# 快照
-# ===========================================================================
 
 
 @dataclass
 class Snapshot:
-    """一步结束时的完整状态。"""
-
     step: int
     events: list[Event]
-
     block_size: int
     num_blocks: int
     total_capacity: int
-
-    # BlockPool
     blocks: list[dict[str, Any]]
     free_stack: list[int]
     num_free: int
     largest_free_run: int
-
-    # BlockTable
     tables: dict[int, list[int]]
-
-    # Scheduler
     waiting: list[dict[str, Any]]
     running: list[dict[str, Any]]
     finished: list[dict[str, Any]]
-
-    # 指标
     used_tokens: int
     allocated_blocks: int
     allocated_capacity: int
     internal_frag: int
     utilization: float
+    preemptions: int = 0
+    preempted_pending: list[int] = field(default_factory=list)
+    preempt_enabled: bool = True

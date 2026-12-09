@@ -44,8 +44,11 @@ def main() -> None:
           f"= 容量 {sc.total_capacity} token")
     print(f"  请求 {sc.n_requests} 个：prompt {sc.prompt_len} → max_len {sc.max_len}"
           f"（每个最多占 {(-(-sc.max_len // sc.block_size))} 块）")
+    over = sc.peak_demand_blocks > sc.num_blocks
     print(f"  峰值需求 {sc.peak_demand_blocks} 块 / 容量 {sc.num_blocks} 块"
-          + ("  ✅" if sc.peak_demand_blocks <= sc.num_blocks else "  ❌ 会卡死"))
+          + ("  ✅ 能容纳" if not over else
+             ("  ⚠️ 超出 → 需要抢占" if sc.enable_preemption
+              else "  ❌ 超出且抢占已关闭 → 会死锁")))
     print("=" * 78)
 
     engine, snaps = build(sc)
@@ -53,6 +56,11 @@ def main() -> None:
     print(f"完成 {len(engine.scheduler.finished)} 个请求: "
           f"{[r.req_id for r in engine.scheduler.finished]}")
     print(f"最终空闲块 {engine.pool.num_free} / {sc.num_blocks}")
+    if engine.preemptions:
+        lost = sum(r.lost_tokens for r in engine.scheduler.finished) + \
+               sum(r.lost_tokens for r in engine.scheduler.running)
+        print(f"抢占 {engine.preemptions} 次，累计作废 "
+              f"{lost} 个 token（重算代价）")
 
     if args.print_trace:
         print()

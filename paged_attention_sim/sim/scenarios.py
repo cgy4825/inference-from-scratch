@@ -27,6 +27,7 @@ class Scenario:
     prompt_len: int = 16
     max_len: int = 64
     arrival_interval: int = 2
+    enable_preemption: bool = True
 
     @property
     def total_capacity(self) -> int:
@@ -71,6 +72,35 @@ SCENARIOS: dict[str, Scenario] = {
         n_requests=2, prompt_len=16, max_len=192,
         arrival_interval=4,
     ),
+
+    # ===== 抢占相关 =====
+    "stress": Scenario(
+        name="stress",
+        description="峰值需求 32 块 > 容量 24 块。开启抢占 → 8 个全部完成；"
+                    "关闭抢占 → 全部死锁。观察块不够时如何抢占最晚到达的请求",
+        num_blocks=24, block_size=16,
+        n_requests=8, prompt_len=16, max_len=64,
+        arrival_interval=1,
+        enable_preemption=True,
+    ),
+    "stress_nopreempt": Scenario(
+        name="stress_nopreempt",
+        description="同上场景但关闭抢占：所有请求卡死在原地，用来对比"
+                    "「没有抢占会死锁」",
+        num_blocks=24, block_size=16,
+        n_requests=8, prompt_len=16, max_len=64,
+        arrival_interval=1,
+        enable_preemption=False,
+    ),
+    "heavy": Scenario(
+        name="heavy",
+        description="峰值需求 96 块 > 容量 24 块。抢占会很频繁，作废的 token "
+                    "（重算代价）明显上升",
+        num_blocks=24, block_size=16,
+        n_requests=24, prompt_len=16, max_len=64,
+        arrival_interval=0,
+        enable_preemption=True,
+    ),
 }
 
 
@@ -79,7 +109,8 @@ def build(scenario: Scenario) -> tuple[Engine, list]:
     engine = Engine(
         num_blocks=scenario.num_blocks,
         block_size=scenario.block_size,
-        max_steps=300,
+        max_steps=2000,
+        enable_preemption=scenario.enable_preemption,
     )
     snaps = engine.run(scenario.make_requests())
     return engine, snaps
