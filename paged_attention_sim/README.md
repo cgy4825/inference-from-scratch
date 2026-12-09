@@ -164,6 +164,51 @@ paged_attention_sim/
 
 ---
 
+---
+
+## Fig 3 对比模式：连续分配 vs 分页分配
+
+论文 Fig 3 画的是"现有系统的三种浪费"。要复现它，必须区分两个长度：
+
+```
+max_len     请求【预留】的长度（现有系统按这个占空间）
+target_len  请求【实际】会生成到的长度（真实需求）
+
+max_len − target_len = 内部碎片
+```
+
+### 怎么跑
+
+```bash
+python -m paged_attention_sim.run_demo --scenario fig3_contiguous
+python -m paged_attention_sim.run_demo --scenario fig3_paged
+```
+
+生成两个文件，用浏览器并排打开对比：
+
+- `out/demo_fig3_contiguous.html` —— 现有系统（预留连续块）
+- `out/demo_fig3_paged.html` —— vLLM（按需分页）
+
+### 实测对比
+
+场景：24 块 × 16 token = 384 token 容量，9 个请求，
+每个预留 64 token（4 块）但实际只用 32 token（2 块）。
+
+| 指标 | 连续分配 | 分页分配 |
+|---|---:|---:|
+| 完成请求数 | 9 | 9 |
+| **峰值并发** | **6** | **8** |
+| 峰值已分配块 | 24 | 16 |
+| **峰值内部碎片** | **252 token** | **64 token** |
+| 最后完成步 | 35 | 31 |
+
+**结论：同样 384 token 容量，连续分配浪费的内部碎片是分页的约 4 倍，
+直接导致峰值并发少 2 个。**
+
+这就是论文 Fig 3 想说明的事：不是显存不够，是**预留式分配**用不掉。
+
+---
+
 ## 已知限制与下一步
 
 ### ⚠️ 没有抢占（preemption）

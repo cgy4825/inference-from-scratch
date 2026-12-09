@@ -31,7 +31,8 @@ else:
 def main() -> None:
     ap = argparse.ArgumentParser(description="PagedAttention KV Cache 模拟器")
     ap.add_argument("--scenario", default="basic", choices=sorted(SCENARIOS))
-    ap.add_argument("--out", default="paged_attention_sim/out/demo.html")
+    ap.add_argument("--out", default=None,
+                    help="默认 paged_attention_sim/out/demo_<scenario>.html")
     ap.add_argument("--print-trace", action="store_true",
                     help="在终端打印前 30 步的数据流")
     args = ap.parse_args()
@@ -45,6 +46,12 @@ def main() -> None:
     print(f"  请求 {sc.n_requests} 个：prompt {sc.prompt_len} → max_len {sc.max_len}"
           f"（每个最多占 {(-(-sc.max_len // sc.block_size))} 块）")
     over = sc.peak_demand_blocks > sc.num_blocks
+    print(f"  分配模式 {sc.alloc_mode}"
+          + ("  ← 现有系统（预留连续块）" if sc.alloc_mode == "contiguous"
+             else "  ← vLLM（按需分页）"))
+    print(f"  预留 max_len {sc.max_len} token / 实际生成到 "
+          f"{int(sc.max_len * sc.target_ratio)} token"
+          + ("  （差额就是内部碎片）" if sc.target_ratio < 1 else ""))
     print(f"  峰值需求 {sc.peak_demand_blocks} 块 / 容量 {sc.num_blocks} 块"
           + ("  ✅ 能容纳" if not over else
              ("  ⚠️ 超出 → 需要抢占" if sc.enable_preemption
@@ -72,8 +79,9 @@ def main() -> None:
         f"{sc.num_blocks} 物理块 × {sc.block_size} token · "
         f"{sc.n_requests} 个请求 · 共 {len(frames)} 步"
     )
+    out = args.out or f"paged_attention_sim/out/demo_{sc.name}.html"
     path = write_player_html(
-        frames, args.out,
+        frames, out,
         title="PagedAttention KV Cache 模拟器：四个组件如何协作",
         subtitle=subtitle,
     )

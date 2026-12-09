@@ -78,7 +78,8 @@ class Request:
     req_id: int
     arrival_step: int
     prompt_len: int
-    max_len: int
+    max_len: int                 # 【预留】长度：连续分配按它占空间
+    target_len: int | None = None  # 【实际】会生成到哪；None 表示生成到 max_len
 
     state: RequestState = RequestState.WAITING
     num_generated: int = 0
@@ -91,8 +92,13 @@ class Request:
         return self.prompt_len + self.num_generated
 
     @property
+    def effective_len(self) -> int:
+        """实际会生成到的长度。max_len 与它的差额就是内部碎片。"""
+        return self.target_len if self.target_len is not None else self.max_len
+
+    @property
     def is_done(self) -> bool:
-        return self.num_tokens >= self.max_len
+        return self.num_tokens >= self.effective_len
 
 
 @dataclass
@@ -120,9 +126,33 @@ class BlockPool:
         self.free_stack: list[int] = list(range(num_blocks))
 
     def get_new_blocks(self, n: int) -> list[int] | None:
+        """按需取 n 个空闲块（不要求连续）—— 分页分配用。"""
         if len(self.free_stack) < n:
             return None
         return [self.free_stack.pop() for _ in range(n)]
+
+    def get_contiguous_blocks(self, n: int) -> list[int] | None:
+        """取 n 个【连续】空闲块 —— 连续分配用。
+
+        这就是论文 Fig 3 里外部碎片的来源：即使空闲块总数够，
+        也可能凑不出一段连续的长度。
+        """
+        run_start = None
+        run_len = 0
+        for b in self.blocks:
+            if b.is_free:
+                if run_start is None:
+                    run_start = b.block_id
+                run_len += 1
+                if run_len >= n:
+                    ids = list(range(run_start, run_start + n))
+                    for i in ids:
+                        self.free_stack.remove(i)
+                    return ids
+            else:
+                run_start = None
+                run_len = 0
+        return None
 
     def free_blocks(self, ids: list[int]) -> None:
         for bid in ids:
@@ -185,10 +215,11 @@ class BlockTable:
 class KVCacheManager:
     """管理"请求需要多少块"与"池里有多少块"。"""
 
-    def __init__(self, pool: BlockPool) -> None:
+    def __init__(self, pool: BlockPool, mode: str = "paged") -> None:
         self.pool = pool
         self.table = BlockTable()
         self.block_size = pool.block_size
+        self.mode = mode          # "paged" | "contiguous"
 
     def blocks_needed(self, num_tokens: int) -> int:
         return math.ceil(num_tokens / self.block_size)
@@ -198,9 +229,39 @@ class KVCacheManager:
     ) -> tuple[bool, list[int], list[Event]]:
         """确保请求有足够块容纳 target_tokens。"""
         events: list[Event] = []
-        need = self.blocks_needed(target_tokens)
         have = self.table.num_blocks(request.req_id)
 
+        if self.mode == "contiguous":
+            # 连续分配：admit 时一次性预留 max_len 所需的【连续】块；
+            # 之后不再申请新块（空间已留好），只更新填充情况。
+            if have == 0:
+                need = self.blocks_needed(request.max_len)
+                ids = self.pool.get_contiguous_blocks(need)
+                if ids is None:
+                    events.append(Event(
+                        kind="admit_fail", req_id=request.req_id,
+                        text=(f"连续分配需要 {need} 个【连续】空闲块，但凑不出来"
+                              f"（总空闲 {self.pool.num_free}，"
+                              f"最长连续 {self.pool.largest_free_run}）"
+                              f" → 外部碎片导致无法接纳"),
+                        data={"need": need, "free": self.pool.num_free},
+                    ))
+                    return False, [], events
+                self.pool.incref(ids)
+                for bid in ids:
+                    self.table.append(request.req_id, bid)
+                events.append(Event(
+                    kind="admit", req_id=request.req_id,
+                    text=(f"连续分配：为 max_len={request.max_len} 预留 "
+                          f"{need} 个连续块 {ids}（实际只会用到 "
+                          f"{request.effective_len} token）"),
+                    data={"new_blocks": ids},
+                ))
+            self._update_fill(request.req_id, target_tokens)
+            return True, [], events
+
+        # ---- 分页分配（vLLM）----
+        need = self.blocks_needed(target_tokens)
         new_ids: list[int] = []
         if need > have:
             ids = self.pool.get_new_blocks(need - have)
@@ -296,9 +357,11 @@ class Engine:
         max_running: int = 32,
         max_steps: int = 300,
         enable_preemption: bool = True,
+        alloc_mode: str = "paged",
     ) -> None:
         self.pool = BlockPool(num_blocks, block_size)
-        self.manager = KVCacheManager(self.pool)
+        self.manager = KVCacheManager(self.pool, mode=alloc_mode)
+        self.alloc_mode = alloc_mode
         self.scheduler = Scheduler(max_running)
         self.block_size = block_size
         self.num_blocks = num_blocks
@@ -480,7 +543,8 @@ class Engine:
             tables={rid: list(ids) for rid, ids in mgr.table.tables.items()},
             waiting=[{"id": r.req_id, "prompt": r.prompt_len, "max": r.max_len}
                      for r in sch.waiting],
-            running=[{"id": r.req_id, "tokens": r.num_tokens, "max": r.max_len}
+            running=[{"id": r.req_id, "tokens": r.num_tokens, "max": r.max_len,
+                      "target": r.effective_len}
                      for r in sch.running],
             finished=[{"id": r.req_id, "finish": r.finish_step,
                        "preempted": r.preempt_count}
@@ -493,6 +557,7 @@ class Engine:
             preemptions=self.preemptions,
             preempted_pending=sorted(self.preempted_pending),
             preempt_enabled=self.enable_preemption,
+            alloc_mode=self.alloc_mode,
         )
 
 
@@ -519,3 +584,4 @@ class Snapshot:
     preemptions: int = 0
     preempted_pending: list[int] = field(default_factory=list)
     preempt_enabled: bool = True
+    alloc_mode: str = "paged"

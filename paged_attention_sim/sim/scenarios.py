@@ -28,6 +28,8 @@ class Scenario:
     max_len: int = 64
     arrival_interval: int = 2
     enable_preemption: bool = True
+    alloc_mode: str = "paged"      # paged（vLLM）| contiguous（现有系统）
+    target_ratio: float = 1.0      # target_len = max_len * ratio（<1 就有内部碎片）
 
     @property
     def total_capacity(self) -> int:
@@ -45,6 +47,8 @@ class Scenario:
                 arrival_step=i * self.arrival_interval,
                 prompt_len=self.prompt_len,
                 max_len=self.max_len,
+                target_len=max(self.prompt_len,
+                               int(self.max_len * self.target_ratio)),
             )
             for i in range(self.n_requests)
         ]
@@ -92,6 +96,27 @@ SCENARIOS: dict[str, Scenario] = {
         arrival_interval=1,
         enable_preemption=False,
     ),
+    # ===== Fig 3 对比：连续分配 vs 分页分配 =====
+    # 每个请求预留 64 token（4 块），但实际只生成到 32 token（2 块）
+    "fig3_contiguous": Scenario(
+        name="fig3_contiguous",
+        description="现有系统：admit 时按 max_len 预留【连续】块。"
+                    "预留 4 块但只用 2 块 → 内部碎片；凑不出连续段 → 外部碎片",
+        num_blocks=24, block_size=16,
+        n_requests=9, prompt_len=16, max_len=64,
+        arrival_interval=2,
+        alloc_mode="contiguous", target_ratio=0.5,
+    ),
+    "fig3_paged": Scenario(
+        name="fig3_paged",
+        description="vLLM：按实际需要逐块分配。同样容量能同时服务更多请求，"
+                    "内部碎片只剩最后一个不满的块",
+        num_blocks=24, block_size=16,
+        n_requests=9, prompt_len=16, max_len=64,
+        arrival_interval=2,
+        alloc_mode="paged", target_ratio=0.5,
+    ),
+
     "heavy": Scenario(
         name="heavy",
         description="峰值需求 96 块 > 容量 24 块。抢占会很频繁，作废的 token "
@@ -111,6 +136,7 @@ def build(scenario: Scenario) -> tuple[Engine, list]:
         block_size=scenario.block_size,
         max_steps=2000,
         enable_preemption=scenario.enable_preemption,
+        alloc_mode=scenario.alloc_mode,
     )
     snaps = engine.run(scenario.make_requests())
     return engine, snaps
