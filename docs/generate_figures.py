@@ -815,3 +815,91 @@ ax2.set_title("The advantage converges as arrival saturates the system",
 ax2.set_ylim(0.3, 1.95)
 
 save(fig, "r7_fig2_static_vs_continuous.png")
+
+
+# ============================================================
+# 报告八 · 图 1：抢占关闭 vs 开启
+# ============================================================
+print("\n[报告八]")
+R8_SCEN = ["basic\n(24=24)", "stress\n(32>24)", "burst\n(48>24)", "heavy\n(96>24)"]
+R8_OFF = [6, 0, 0, 0]
+R8_ON = [6, 8, 12, 24]
+R8_LOST = [0, 56, 128, 384]
+
+fig, ax = plt.subplots(figsize=(7.2, 4.2))
+x = np.arange(4)
+w = 0.36
+ax.bar(x - w/2, R8_OFF, w, color=C_VERM, alpha=0.85, edgecolor="white",
+       label="preemption OFF")
+ax.bar(x + w/2, R8_ON, w, color=C_GREEN, alpha=0.85, edgecolor="white",
+       label="preemption ON")
+
+for i in range(4):
+    ax.text(i - w/2, R8_OFF[i] + 0.5, str(R8_OFF[i]), ha="center",
+            fontsize=9, color=C_VERM, fontweight="bold")
+    ax.text(i + w/2, R8_ON[i] + 0.5, str(R8_ON[i]), ha="center",
+            fontsize=9, color=C_GREEN, fontweight="bold")
+    if R8_LOST[i]:
+        ax.text(i + w/2, R8_ON[i] / 2, f"{R8_LOST[i]}\nlost", ha="center",
+                va="center", fontsize=7.5, color="white", fontweight="bold")
+
+ax.axhline(0, color="#333", linewidth=1)
+ax.set_xticks(x)
+ax.set_xticklabels(R8_SCEN, fontsize=9)
+ax.set_xlabel("Scenario (peak demand vs capacity, blocks)")
+ax.set_ylabel("Requests completed")
+ax.set_title("Preemption is mandatory under overload\n"
+             "OFF: deadlock (0 completed)  ·  ON: all complete, cost = lost tokens")
+ax.legend(loc="upper left", fontsize=9)
+ax.set_ylim(0, 30)
+save(fig, "r8_fig1_preemption.png")
+
+# ============================================================
+# 报告八 · 图 2：连续分配 vs 分页分配（Fig 3）
+# ============================================================
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.0, 3.9),
+                               gridspec_kw={"wspace": 0.30})
+names = ["contiguous\n(reserve)", "paged\n(vLLM)"]
+colors = [C_VERM, C_GREEN]
+
+ax1.bar(names, [252, 64], color=colors, alpha=0.85, edgecolor="white", width=0.5)
+for i, v in enumerate([252, 64]):
+    ax1.text(i, v + 6, str(v), ha="center", fontsize=11, fontweight="bold")
+ax1.set_ylabel("Peak internal fragmentation (tokens)")
+ax1.set_title("Internal fragmentation\n(252 -> 64, i.e. 3.9x less)", fontsize=10)
+
+ax2.bar(names, [6, 8], color=colors, alpha=0.85, edgecolor="white", width=0.5)
+for i, v in enumerate([6, 8]):
+    ax2.text(i, v + 0.15, str(v), ha="center", fontsize=11, fontweight="bold")
+ax2.set_ylabel("Peak concurrent requests")
+ax2.set_title("Peak concurrency\n(6 -> 8, i.e. 1.33x more)", fontsize=10)
+ax2.set_ylim(0, 10)
+
+save(fig, "r8_fig2_contiguous_vs_paged.png")
+
+# ============================================================
+# 报告八 · 图 3：前缀共享
+# ============================================================
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.0, 3.9),
+                               gridspec_kw={"wspace": 0.32})
+nm = ["no sharing", "prefix sharing"]
+
+ax1.bar(nm, [6, 11], color=[C_ORANGE, C_PURP], alpha=0.85,
+        edgecolor="white", width=0.5)
+for i, v in enumerate([6, 11]):
+    ax1.text(i, v + 0.2, str(v), ha="center", fontsize=11, fontweight="bold")
+ax1.set_ylabel("Peak concurrent requests")
+ax1.set_title("Concurrency improves 1.83x\n(more requests fit in same memory)",
+              fontsize=10)
+ax1.set_ylim(0, 14)
+
+ax2.bar(nm, [7, 16], color=[C_ORANGE, C_PURP], alpha=0.85,
+        edgecolor="white", width=0.5)
+for i, v in enumerate([7, 16]):
+    ax2.text(i, v + 0.3, str(v), ha="center", fontsize=11, fontweight="bold")
+ax2.set_ylabel("Preemption count")
+ax2.set_title("Preemption goes UP, not down\n(more concurrency -> more contention)",
+              fontsize=10)
+ax2.set_ylim(0, 20)
+
+save(fig, "r8_fig3_prefix_sharing.png")
