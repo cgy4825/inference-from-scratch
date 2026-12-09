@@ -1,13 +1,52 @@
 # PagedAttention KV Cache 模拟器
 
-用纯 Python 模拟 vLLM 的 KV Cache 分页管理，**并可视化成可交互的播放器**。
+把 vLLM 的 KV Cache 管理拆成**四个组件**模拟出来，并做成可交互的仪表盘，
+用来回答一个问题：
 
-目的不是复刻 vLLM，而是把论文里的机制变成能看见、能改、能验证的东西：
+> **一个请求进来到完成，这四个组件各自做了什么、状态怎么变、数据怎么流？**
 
-- 内部碎片是怎么产生的
-- 外部碎片为什么会被消除
-- 为什么连续分配会"占着茅坑不拉屎"
-- （下一版）没有抢占为什么会死锁
+---
+
+## 四个组件与它们的职责
+
+| 组件 | 职责 | 关键状态 |
+|---|---|---|
+| **Scheduler** | 三个队列：waiting / running / finished。<br>每轮决定接纳谁、谁生成 token | 队列内容 |
+| **KVCacheManager** | 为请求申请块、记录占了几块、释放时归还 | 每个请求 → 物理块列表 |
+| **BlockPool** | 一堆等大的物理块，管理空闲块 | 空闲栈、每块的 ref_cnt 与已存 token 数 |
+| **BlockTable** | 每个请求一张表：逻辑块序号 → 物理块号 | 映射表 |
+
+**PagedAttention 的核心就在 BlockTable**：模型看到的逻辑块是连续的，
+实际物理块可以不连续，靠这张表翻译。
+
+---
+
+## 一次请求的完整生命周期
+
+```
+① 到达        Scheduler.waiting.append(req)
+                 ↓
+② 被接纳      Scheduler.schedule() 选中
+              → KVCacheManager.allocate_slots(req, prompt_len)
+              → BlockPool.get_new_blocks(n) 返回物理块号
+              → BlockTable[req] = [b0, b1, ...]，每块 ref_cnt += 1
+                 ↓
+③ 逐 token    每轮 decode：需要的块数增加时才再申请 1 块
+                 ↓
+④ 完成        KVCacheManager.free(req) → BlockPool 收回 → BlockTable 删除
+```
+
+**每一步都会产生一组事件，记录"谁调用了谁"。这就是仪表盘里"本步数据流"面板的内容。**
+
+实例（`basic` 场景第 0 步的真实输出）：
+
+```
+[到达] req0 到达 (prompt=16, max_len=64) → Scheduler.waiting
+[接纳] BlockPool.get_new_blocks(1) → 物理块 [23]；BlockTable[0] 现指向 [23]
+[接纳] Scheduler 接纳 req0：waiting → running
+[扩块] BlockPool.get_new_blocks(1) → 物理块 [22]；BlockTable[0] 现指向 [23, 22]
+[生成] req0 生成第 1 个 token（序列长度 17/64），顺带申请新块 [22]
+```
 
 ---
 
@@ -15,12 +54,11 @@
 
 ```bash
 # 在仓库根目录
-python -m paged_attention_sim.run_demo --scenario basic
-
-# 输出
-#   终端：两种分配器的指标对比表
-#   文件：paged_attention_sim/out/demo.html  ← 用浏览器打开
+python -m paged_attention_sim.run_demo                # 生成仪表盘
+python -m paged_attention_sim.run_demo --print-trace  # 同时在终端打印数据流
 ```
+
+生成 `paged_attention_sim/out/demo.html`，**用浏览器打开**。
 
 **播放器操作：**
 
@@ -33,38 +71,46 @@ python -m paged_attention_sim.run_demo --scenario basic
 
 ---
 
+## 仪表盘的六个面板
+
+| 面板 | 看什么 |
+|---|---|
+| **① Scheduler** | waiting / running / finished 三个队列的实时内容 |
+| **② KVCacheManager** | 每个请求占了几块、具体是哪几个物理块 |
+| **③ BlockPool** | 每块的 block_id、ref_cnt、已存 token 数、填充水位 |
+| **④ BlockTable** | `L0→P23  L1→P22` 这样的映射明细 |
+| **⑤ 本步数据流** | 这一步的完整调用链（到达/接纳/扩块/生成/完成） |
+| **⑥ 指标** | 利用率、已分配块、内部碎片、已存 token、空闲块 |
+
+**视觉编码：**
+
+- 方块颜色 = 占用它的请求
+- 方块内填充高度 = `已存 token / block_size`
+- **有颜色但填充少 = 内部碎片**
+- 深灰 `free` = 空闲块
+
+---
+
 ## 目录结构
 
 ```
 paged_attention_sim/
 ├── sim/
-│   ├── core.py         # ⭐ 核心：Block / Request / 两种分配器 / Engine
-│   └── scenarios.py    # 预置工作负载 + 对比统计
+│   ├── core.py         # Block / BlockPool / BlockTable / KVCacheManager
+│   │                   #   / Scheduler / Engine / Event / Snapshot
+│   └── scenarios.py    # 预置场景 + 终端 trace 打印
 ├── viz/
-│   └── player.py       # 把快照序列渲染成自包含 HTML 播放器
+│   └── player.py       # 把 Snapshot 序列渲染成自包含 HTML 仪表盘
 ├── run_demo.py         # 入口
-├── out/demo.html       # 生成物（可提交，浏览器直接打开）
+├── out/demo.html       # 生成物（浏览器直接打开）
 └── README.md
 ```
 
-**为什么分成 `sim/` 和 `viz/`：**
+**`sim/` 不导入任何绘图库**，只输出 `Snapshot` 和 `Event`：
 
-- `sim/` **不导入任何绘图库**，只输出「每一步的状态快照」
-- 这样核心逻辑可以用不变量测试（`已分配 + 空闲 == 总数`），不用看图判断对错
+- 核心逻辑可以单测（`空闲块 + 已分配块 == 总数`），不用看图判断对错
 - 可视化可以换（HTML → GIF → 终端），不影响核心
-
-这与真实系统的做法一致：引擎产出 trace/metrics，UI 只消费。
-
----
-
-## 两种分配器
-
-| | `ContiguousAllocator` | `PagedAllocator` |
-|---|---|---|
-| 分配时机 | 请求入场时一次性 | 按需，逐块 |
-| 连续性要求 | **必须连续** | 不要求 |
-| 内部碎片 | 大（预留 max_len，实际填不满） | 只剩最后一个不满块 |
-| 外部碎片 | 大（凑不出连续段就拒绝） | 消除（所有块等大） |
+- 与真实系统一致：引擎产出 trace/metrics，UI 只消费
 
 ---
 
@@ -72,72 +118,37 @@ paged_attention_sim/
 
 | 名称 | 说明 |
 |---|---|
-| `basic` | 6 个请求，max_len 是 prompt 的 4 倍（默认） |
-| `longctx` | max_len 是 prompt 的 8 倍，内部碎片最极端 |
-| `many` | 12 个短请求，观察块池被切成很多小块 |
-| `deadlock` | 峰值需求超容量 → 演示"无抢占会卡死" |
+| `basic` | 6 个请求，prompt 16 token（1 块）→ max_len 64（4 块） |
+| `burst` | 6 个请求同时到达，观察 waiting 队列排队 |
+| `longctx` | 2 个请求、每个需 12 块，观察大请求吃满块池 |
+
+**都保证峰值需求 ≤ 容量**——本版还没有抢占，超容量会卡死（见下）。
 
 ---
 
-## 当前版本的统计口径
+## 已知限制与下一步
 
-三个层次必须分清：
+### ⚠️ 没有抢占（preemption）
 
-```
-total_capacity_tokens      物理块池总容量（常量）
-allocated_capacity_tokens  已被某个请求占用的块容量
-used_tokens                其中真正填了 K/V 的 token 数
-```
+**如果所有请求的峰值需求之和超过物理块容量，分页分配会卡死**：
+每个请求都长不大，谁也完不成。
 
-派生指标：
+这不是 bug——vLLM 论文 §4.5 的抢占机制正是为此存在：
+块不够时把最晚到达的请求（FCFS）整批换出，让更早的请求继续。
 
-| 指标 | 公式 | 含义 |
-|---|---|---|
-| **平均占用容量比例** | allocated / total | 占了多少物理块池。连续分配因预留而偏高 |
-| **块内填充率** | used / allocated | 占住的块里有多少真在用 = 1 − 内部碎片率 |
-| **累计内部碎片** | Σ(allocated − used) | 持续浪费的「显存 × 时间」 |
-
-### `basic` 场景的实测结果
-
-| 指标 | 连续分配 | 分页分配 | 对比 |
-|---|---:|---:|---:|
-| 完成请求数 | 6 | 6 | 1.00× |
-| 平均占用容量比例 | **89.6%** | 61.3% | **−28pt** |
-| 累计已分配容量(token·步) | 72,960 | 49,920 | 0.68× |
-| 累计有效使用(token·步) | 45,600 | 45,600 | 1.00× |
-| 累计内部碎片(token·步) | 27,360 | **4,320** | **0.16×** |
-| **块内填充率** | **62.5%** | **91.3%** | **+29pt** |
-
-**怎么读：**两边处理的是同一批请求，所以「累计有效使用」必然相同。
-差别不在干了多少活，而在于**为了干这些活占了多少显存**。
-
-固定容量下，连续分配占着大量空块不给别人用 → 能并发的请求数就少。
-这就是 PagedAttention 提高吞吐的来源。
-
----
-
-## 视觉编码（播放器里）
-
-| 元素 | 含义 |
+| 优先级 | 任务 |
 |---|---|
-| 每个方块 | 一个物理块 |
-| 方块颜色 | 占用它的请求（同请求同色） |
-| 方块内的填充高度 | `num_used / block_size` |
-| **有颜色但填充很低** | **内部碎片**（预留了但没用） |
-| 深灰空方块 | 完全空闲 |
-| 下方进度条 | 该请求已生成 token / max_len |
+| **P0** | **实现抢占**：FCFS + 抢占最晚请求 + 重算/换出 |
+| P0 | 前缀共享：靠 `ref_cnt` + BlockTable 相同块 + CoW（BlockPool 已留出接口） |
+| P1 | 不变量测试：每步验证 `num_free + allocated == num_blocks` |
+| P1 | 对照真实 vLLM：用报告一实测的 28,672 B/token 校验块容量 |
+| P2 | 导出 GIF 供报告使用 |
 
----
+### 为什么用 HTML 而不是 GIF
 
-## 下一版计划
-
-| 优先级 | 任务 | 说明 |
-|---|---|---|
-| **P0** | **实现抢占（preemption）** | 按论文 §4.5：FCFS，抢占最晚到达的请求，块不够时重算或换出。**没有它，分页分配在峰值超容量时会死锁** |
-| P0 | 对照真实 vLLM 数字 | 用报告一实测的 `851,072 tokens` 反推的 28,672 B/token 校验模拟器 |
-| P1 | 不变量测试 | `已分配 + 空闲 == 总数` 每步成立 |
-| P1 | Prefix caching 共享 | 两个请求指向同一物理块 + 引用计数 + CoW |
-| P2 | 导出 GIF | 给报告用（静态图已有，动图可选） |
+1. **GIF 无法暂停/单步**，而这里要看清每一步的状态变化
+2. 零依赖，浏览器打开即可
+3. 可提交进仓库，在 GitHub 上直接查看
 
 ---
 
@@ -145,8 +156,8 @@ used_tokens                其中真正填了 K/V 的 token 数
 
 | 报告 | 关联点 |
 |---|---|
-| [报告一](../docs/experiment_report_01_benchmark.md) | KV Cache 每 token 28,672 字节（实测反推）→ 模拟器的物理基数 |
-| [报告三](../docs/experiment_report_03_kv_quantization.md) | 每 token 字节数减半 → 容量翻倍，可在这里模拟 |
-| [报告五](../docs/experiment_report_05_prefix_caching.md) | prefix 共享的收益 → 下一版实现块级共享 |
+| [报告一](../docs/experiment_report_01_benchmark.md) | KV Cache 每 token 28,672 字节 → 模拟器的物理基数 |
+| [报告三](../docs/experiment_report_03_kv_quantization.md) | 每 token 字节数减半 → 容量翻倍的模拟 |
+| [报告五](../docs/experiment_report_05_prefix_caching.md) | 前缀共享 = 两个 BlockTable 指向同一批物理块 |
 
 **论文依据**：vLLM (SOSP'23) §4.1–§4.5

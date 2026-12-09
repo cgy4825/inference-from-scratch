@@ -1,91 +1,80 @@
-"""把模拟器产出的快照序列渲染成一个可交互的 HTML 播放器。
+"""把模拟器的快照序列渲染成一个「系统仪表盘」式的可交互 HTML 页面。
 
-为什么用 HTML 而不是 GIF
-------------------------
-1. **可控播放**：播放/暂停、单步前后、调速、拖动进度条
-2. **零依赖**：单个自包含 HTML 文件，双击就能在浏览器打开
-3. **可视化更强**：每个块可以画"填充水位"，内部碎片一眼可见
-4. **可进仓库**：提交后能在 GitHub 上直接打开
-
-用法
-----
+面板布局
+--------
 ::
 
-    from viz.player import build_frames, write_player_html
-    frames = build_frames(snaps_a, snaps_b)
-    write_player_html(frames, "out/demo.html", title="...")
+    ┌────────────────────────┬──────────────────────────────────┐
+    │ ① Scheduler            │ ③ BlockPool（物理块网格）        │
+    │   waiting/running/     │   ref_cnt + 填充水位             │
+    │   finished 三个队列    │                                  │
+    ├────────────────────────┼──────────────────────────────────┤
+    │ ② KVCacheManager       │ ④ BlockTable                     │
+    │   每个请求占几块/需几块│   逻辑块 → 物理块映射            │
+    ├────────────────────────┴──────────────────────────────────┤
+    │ ⑤ 本步数据流（事件日志，逐步显示调用链）                  │
+    ├───────────────────────────────────────────────────────────┤
+    │ ⑥ 指标：利用率 / 已分配 / 内部碎片 / 空闲块               │
+    └───────────────────────────────────────────────────────────┘
 
-
-视觉编码
---------
-- 每个方块 = 一个物理块
-- 方块的颜色 = 占用它的请求（同一请求同色）
-- 方块内的填充高度 = ``num_used / block_size``
-- **有颜色但填充很低的方块 = 内部碎片**（预留了但没用）
-- 深灰空方块 = 完全空闲
+每一帧显示"这一步四个组件各自的状态"以及"这一步发生了什么"，
+配合播放控制就能看清一次请求从到达到完成的完整过程。
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 from typing import Any
 
 from ..sim.core import Snapshot
 
 
-# ---------------------------------------------------------------------------
-# 数据整理
-# ---------------------------------------------------------------------------
+def _frame(snap: Snapshot) -> dict[str, Any]:
+    """把一份 Snapshot 转成前端可直接用的结构。"""
+    # 物理块 → 占用它的请求（从 block table 反推，用于上色）
+    owner: dict[int, int] = {}
+    for req_id, ids in snap.tables.items():
+        for b in ids:
+            owner[b] = req_id
 
-
-def _panel(snap: Snapshot) -> dict[str, Any]:
-    """把一份快照整理成前端需要的结构。"""
     return {
         "step": snap.step,
-        "name": snap.allocator_name,
-        "block_size": snap.block_size,
-        "total_blocks": snap.total_blocks,
+        "bs": snap.block_size,
+        "nb": snap.num_blocks,
         "blocks": [
-            {"id": b.block_id, "owner": b.owner, "used": b.num_used,
-             "bs": b.block_size}
+            {
+                "id": b["id"],
+                "ref": b["ref"],
+                "tokens": b["tokens"],
+                "owner": owner.get(b["id"]),
+            }
             for b in snap.blocks
         ],
-        "requests": [
-            {"id": r.req_id, "state": r.state, "tokens": r.num_tokens,
-             "max_len": r.max_len, "blocks": r.blocks,
-             "finish_step": r.finish_step}
-            for r in snap.requests
+        "free_stack": snap.free_stack,
+        "num_free": snap.num_free,
+        "largest_run": snap.largest_free_run,
+        "tables": {str(k): v for k, v in snap.tables.items()},
+        "waiting": snap.waiting,
+        "running": snap.running,
+        "finished": snap.finished,
+        "events": [
+            {"kind": e.kind, "req": e.req_id, "text": e.text}
+            for e in snap.events
         ],
-        "stats": {
+        "metrics": {
             "util": snap.utilization,
-            "alloc_ratio": snap.allocated_ratio,
-            "total_cap": snap.total_capacity_tokens,
-            "alloc_cap": snap.allocated_capacity_tokens,
+            "alloc_blocks": snap.allocated_blocks,
+            "alloc_cap": snap.allocated_capacity,
             "used": snap.used_tokens,
-            "frag": snap.internal_frag_tokens,
-            "free_blocks": snap.free_blocks,
-            "largest_run": snap.largest_free_run,
+            "frag": snap.internal_frag,
+            "free": snap.num_free,
+            "total_cap": snap.total_capacity,
         },
     }
 
 
-def build_frames(
-    snaps_a: list[Snapshot],
-    snaps_b: list[Snapshot],
-) -> list[dict[str, Any]]:
-    """把两个分配器的快照序列对齐成一帧一帧的结构。
-
-    两者的步数不同（分页分配通常更快结束），短的一方在末尾重复最后一帧，
-    这样对比不会被"一边已经结束"打断。
-    """
-    n = max(len(snaps_a), len(snaps_b))
-    frames: list[dict[str, Any]] = []
-    for i in range(n):
-        a = snaps_a[min(i, len(snaps_a) - 1)]
-        b = snaps_b[min(i, len(snaps_b) - 1)]
-        frames.append({"index": i, "a": _panel(a), "b": _panel(b)})
-    return frames
+def build_frames(snaps: list[Snapshot]) -> list[dict[str, Any]]:
+    return [_frame(s) for s in snaps]
 
 
 # ---------------------------------------------------------------------------
@@ -98,130 +87,104 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <title>__TITLE__</title>
 <style>
-  :root {
-    --bg: #12161c;
-    --panel: #1a2029;
-    --line: #2b3440;
-    --text: #d8dee9;
-    --dim: #7b8794;
-    --accent: #4da3ff;
-    --good: #3ddc84;
-    --bad: #ff6b6b;
-    --warn: #ffc247;
+  :root{
+    --bg:#0f1318; --panel:#161c23; --panel2:#1b232c; --line:#28323d;
+    --text:#dfe6ee; --dim:#7f8d9c; --accent:#4da3ff;
+    --green:#3ddc84; --red:#ff6b6b; --yellow:#ffc247; --purple:#b78cff;
   }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 18px 22px 28px;
-    background: var(--bg); color: var(--text);
-    font-family: "DejaVu Sans", "Segoe UI", system-ui, sans-serif;
-    font-size: 14px;
-  }
-  h1 { font-size: 17px; margin: 0 0 4px; font-weight: 600; }
-  .sub { color: var(--dim); font-size: 12.5px; margin-bottom: 14px; }
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 18px 26px;background:var(--bg);color:var(--text);
+       font-family:"DejaVu Sans","Segoe UI",system-ui,sans-serif;font-size:13.5px}
+  h1{font-size:16px;margin:0 0 3px;font-weight:650}
+  .sub{color:var(--dim);font-size:12px;margin-bottom:12px}
 
-  /* ---------- 控制条 ---------- */
-  .controls {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-    background: var(--panel); border: 1px solid var(--line);
-    border-radius: 8px; padding: 10px 14px; margin-bottom: 16px;
-  }
-  button {
-    background: #232c38; color: var(--text); border: 1px solid var(--line);
-    border-radius: 6px; padding: 6px 13px; cursor: pointer;
-    font-size: 13.5px; font-family: inherit; transition: .12s;
-  }
-  button:hover { background: #2e3947; border-color: #3c4a5c; }
-  button:active { transform: translateY(1px); }
-  button.primary {
-    background: var(--accent); color: #07121f; border-color: var(--accent);
-    font-weight: 700; min-width: 92px;
-  }
-  button.primary:hover { background: #6cb5ff; }
-  input[type=range] { flex: 1; min-width: 160px; accent-color: var(--accent); }
-  .stepbox { font-variant-numeric: tabular-nums; color: var(--dim); min-width: 86px; }
-  select {
-    background: #232c38; color: var(--text); border: 1px solid var(--line);
-    border-radius: 6px; padding: 6px 8px; font-family: inherit;
-  }
+  /* 控制条 */
+  .ctrl{display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+        background:var(--panel);border:1px solid var(--line);border-radius:8px;
+        padding:9px 13px;margin-bottom:13px}
+  button{background:#222b36;color:var(--text);border:1px solid var(--line);
+         border-radius:6px;padding:5px 12px;cursor:pointer;font:inherit;font-size:13px;
+         transition:.12s}
+  button:hover{background:#2c3743;border-color:#3b4a5a}
+  button:active{transform:translateY(1px)}
+  button.pri{background:var(--accent);color:#04121f;border-color:var(--accent);
+             font-weight:700;min-width:86px}
+  button.pri:hover{background:#6cb5ff}
+  input[type=range]{flex:1;min-width:140px;accent-color:var(--accent)}
+  .step{font-variant-numeric:tabular-nums;color:var(--dim);min-width:78px}
+  select{background:#222b36;color:var(--text);border:1px solid var(--line);
+         border-radius:6px;padding:5px 7px;font:inherit;font-size:13px}
 
-  /* ---------- 双栏 ---------- */
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  @media (max-width: 980px) { .grid2 { grid-template-columns: 1fr; } }
+  /* 四宫格 */
+  .grid{display:grid;grid-template-columns:minmax(260px,32%) 1fr;
+        gap:12px;margin-bottom:12px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+         padding:11px 13px 12px}
+  .panel h2{font-size:12.5px;margin:0 0 8px;font-weight:650;color:var(--text);
+            display:flex;align-items:center;gap:7px}
+  .num{display:inline-flex;align-items:center;justify-content:center;
+       width:17px;height:17px;border-radius:4px;background:#2b3642;
+       color:var(--accent);font-size:10.5px;font-weight:700}
+  .note{color:var(--dim);font-size:11px;margin:-4px 0 8px}
 
-  .panel {
-    background: var(--panel); border: 1px solid var(--line);
-    border-radius: 8px; padding: 13px 15px 15px;
-  }
-  .panel h2 {
-    font-size: 14.5px; margin: 0 0 3px; font-weight: 600;
-    display: flex; align-items: center; gap: 8px;
-  }
-  .tag {
-    font-size: 11px; padding: 2px 7px; border-radius: 4px;
-    background: #26303c; color: var(--dim); font-weight: 500;
-  }
-  .panelnode { color: var(--dim); font-size: 12px; margin-bottom: 11px; }
+  /* 队列 */
+  .queue{margin-bottom:9px}
+  .qlab{font-size:11px;color:var(--dim);margin-bottom:4px;letter-spacing:.3px}
+  .chips{display:flex;flex-wrap:wrap;gap:5px;min-height:23px}
+  .chip{padding:2px 8px;border-radius:11px;font-size:11.5px;
+        font-variant-numeric:tabular-nums;border:1px solid transparent}
+  .chip.wait{background:#2a2418;color:var(--yellow);border-color:#4a3f1e}
+  .chip.run{background:#132a20;color:var(--green);border-color:#1e4a36}
+  .chip.fin{background:#1b2632;color:var(--dim);border-color:#2a3a4a}
+  .empty{color:#4a5663;font-size:11px;font-style:italic}
 
-  /* ---------- 物理块网格 ---------- */
-  .blocks {
-    display: grid; gap: 5px; margin-bottom: 13px;
-    grid-template-columns: repeat(12, 1fr);
-  }
-  .blk {
-    position: relative; height: 42px; border-radius: 4px;
-    background: #0d1117; border: 1px solid #232c38;
-    overflow: hidden;
-  }
-  .blk .fill {
-    position: absolute; left: 0; right: 0; bottom: 0;
-    transition: height .18s ease, background .18s ease;
-  }
-  .blk .lbl {
-    position: absolute; inset: 0; display: flex;
-    align-items: center; justify-content: center;
-    font-size: 9.5px; color: #93a2b3; font-variant-numeric: tabular-nums;
-    text-shadow: 0 1px 2px #000a;
-  }
+  /* 物理块网格 */
+  .blocks{display:grid;grid-template-columns:repeat(12,1fr);gap:4px}
+  .blk{position:relative;height:38px;border-radius:4px;background:#0a0e13;
+       border:1px solid #222b36;overflow:hidden}
+  .blk .fill{position:absolute;left:0;right:0;bottom:0;transition:.18s}
+  .blk .txt{position:absolute;inset:0;display:flex;flex-direction:column;
+            align-items:center;justify-content:center;line-height:1.05;
+            font-size:9px;color:#8fa0b2;font-variant-numeric:tabular-nums;
+            text-shadow:0 1px 2px #000b}
+  .blk .txt b{font-size:9.5px;color:#c3cfdb}
+  .poolfoot{display:flex;gap:14px;margin-top:8px;font-size:11.5px;color:var(--dim)}
+  .poolfoot b{color:var(--text);font-variant-numeric:tabular-nums}
 
-  /* ---------- 请求列表 ---------- */
-  .reqs { display: flex; flex-direction: column; gap: 4px; }
-  .req {
-    display: flex; align-items: center; gap: 8px; font-size: 12.5px;
-    padding: 3px 6px; border-radius: 4px; background: #161c24;
-  }
-  .req .dot { width: 10px; height: 10px; border-radius: 2px; flex: none; }
-  .req .nm { width: 46px; color: var(--dim); font-variant-numeric: tabular-nums; }
-  .req .bar {
-    flex: 1; height: 9px; background: #0d1117; border-radius: 5px;
-    overflow: hidden; position: relative;
-  }
-  .req .bar > i {
-    position: absolute; inset: 0 auto 0 0; border-radius: 5px;
-    transition: width .18s ease;
-  }
-  .req .meta { width: 108px; text-align: right; color: var(--dim);
-               font-variant-numeric: tabular-nums; font-size: 11.5px; }
-  .req.done { opacity: .5; }
-  .req.done .meta { color: var(--good); }
+  /* 请求表 */
+  .reqrow{display:flex;align-items:center;gap:7px;font-size:12px;
+          padding:3px 5px;border-radius:4px;margin-bottom:3px;background:#121821}
+  .dot{width:9px;height:9px;border-radius:2px;flex:none}
+  .rid{width:44px;color:var(--dim);font-variant-numeric:tabular-nums}
+  .blklist{flex:1;font-family:inherit;color:#a9b8c8;font-variant-numeric:tabular-nums;
+           font-size:11.5px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .cnt{color:var(--dim);font-variant-numeric:tabular-nums;font-size:11px;width:62px;
+       text-align:right}
 
-  /* ---------- 统计 ---------- */
-  .stats {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
-    margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--line);
-  }
-  .stat { text-align: center; }
-  .stat .v {
-    font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums;
-  }
-  .stat .k { font-size: 10.5px; color: var(--dim); margin-top: 2px; }
-  .g { color: var(--good); } .r { color: var(--bad); } .y { color: var(--warn); }
+  /* 事件日志 */
+  .log{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+       padding:10px 13px 12px;margin-bottom:12px}
+  .log h2{font-size:12.5px;margin:0 0 8px;font-weight:650}
+  .ev{display:flex;gap:8px;font-size:12px;line-height:1.5;padding:2px 0;
+      border-bottom:1px solid #1d242d}
+  .ev:last-child{border-bottom:none}
+  .ev .k{flex:none;width:84px;font-size:11px;font-weight:600;
+         font-variant-numeric:tabular-nums}
+  .ev .t{flex:1;color:#c8d3de;word-break:break-word}
+  .k-arrive{color:var(--yellow)} .k-admit{color:var(--green)}
+  .k-grow{color:var(--purple)} .k-generate{color:var(--accent)}
+  .k-finish{color:var(--green)} .k-idle{color:#556}
+  .k-admit_fail,.k-grow_fail{color:var(--red)}
 
-  .legend {
-    display: flex; gap: 16px; flex-wrap: wrap; margin-top: 14px;
-    color: var(--dim); font-size: 12px;
-  }
-  .legend span { display: flex; align-items: center; gap: 6px; }
-  .sw { width: 13px; height: 13px; border-radius: 3px; display: inline-block; }
+  /* 指标 */
+  .metrics{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;
+           background:var(--panel);border:1px solid var(--line);border-radius:8px;
+           padding:11px 13px}
+  .m{text-align:center}
+  .m .v{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums}
+  .m .k{font-size:10.5px;color:var(--dim);margin-top:2px}
+  .g{color:var(--green)} .r{color:var(--red)} .y{color:var(--yellow)}
+  .a{color:var(--accent)}
 </style>
 </head>
 <body>
@@ -229,171 +192,222 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <h1>__TITLE__</h1>
 <div class="sub">__SUBTITLE__</div>
 
-<div class="controls">
-  <button id="play" class="primary">▶ 播放</button>
+<div class="ctrl">
+  <button id="play" class="pri">▶ 播放</button>
   <button id="prev">◀ 上一步</button>
   <button id="next">下一步 ▶</button>
-  <button id="reset">⟲ 回到开始</button>
+  <button id="reset">⟲ 重置</button>
   <input type="range" id="scrub" min="0" max="0" value="0" step="1">
-  <span class="stepbox" id="stepbox">step 0 / 0</span>
+  <span class="step" id="stepbox">0 / 0</span>
   <select id="speed">
-    <option value="1200">0.5×</option>
-    <option value="700" selected>1×</option>
-    <option value="380">2×</option>
-    <option value="180">4×</option>
+    <option value="1400">0.5×</option>
+    <option value="800" selected>1×</option>
+    <option value="420">2×</option>
+    <option value="200">4×</option>
   </select>
 </div>
 
-<div class="grid2">
-  <div class="panel" id="panel-a"></div>
-  <div class="panel" id="panel-b"></div>
+<div class="grid">
+  <!-- ① Scheduler -->
+  <div class="panel">
+    <h2><span class="num">1</span>Scheduler</h2>
+    <div class="note">FCFS：waiting 队头拿不到空间时，后面的也不跳过</div>
+    <div class="queue">
+      <div class="qlab">WAITING</div>
+      <div class="chips" id="q-wait"></div>
+    </div>
+    <div class="queue">
+      <div class="qlab">RUNNING</div>
+      <div class="chips" id="q-run"></div>
+    </div>
+    <div class="queue">
+      <div class="qlab">FINISHED</div>
+      <div class="chips" id="q-fin"></div>
+    </div>
+  </div>
+
+  <!-- ③ BlockPool -->
+  <div class="panel">
+    <h2><span class="num">3</span>BlockPool（物理块池）</h2>
+    <div class="note">
+      每格一个物理块 · 上半是 block_id · 下半是 ref_cnt / 已存token
+      · 填充高度 = 已存 token / block_size
+    </div>
+    <div class="blocks" id="pool"></div>
+    <div class="poolfoot">
+      <span>空闲块 <b id="pf-free">0</b></span>
+      <span>最长连续空闲 <b id="pf-run">0</b></span>
+      <span>空闲栈顶 <b id="pf-top">-</b></span>
+    </div>
+  </div>
 </div>
 
-<div class="legend">
-  <span><i class="sw" style="background:#3ddc84"></i> 块内填充 = 已用 token / block_size</span>
-  <span><i class="sw" style="background:#ff6b6b"></i> 有颜色但填充低 = 内部碎片</span>
-  <span><i class="sw" style="background:#0d1117;border:1px solid #232c38"></i> 完全空闲</span>
-  <span id="frag-note"></span>
+<div class="grid">
+  <!-- ② KVCacheManager -->
+  <div class="panel">
+    <h2><span class="num">2</span>KVCacheManager</h2>
+    <div class="note">每个 running 请求占了几块 · 已装多少 token</div>
+    <div id="mgr"></div>
+  </div>
+
+  <!-- ④ BlockTable -->
+  <div class="panel">
+    <h2><span class="num">4</span>BlockTable（逻辑块 → 物理块）</h2>
+    <div class="note">这就是 PagedAttention 的核心：模型看见连续，物理上不连续</div>
+    <div id="table"></div>
+  </div>
+</div>
+
+<!-- ⑤ 数据流 -->
+<div class="log">
+  <h2><span class="num">5</span>本步数据流（这一步谁调用了谁）</h2>
+  <div id="events"></div>
+</div>
+
+<!-- ⑥ 指标 -->
+<div class="metrics">
+  <div class="m"><div class="v a" id="m-util">0%</div><div class="k">显存利用率</div></div>
+  <div class="m"><div class="v" id="m-alloc">0</div><div class="k">已分配块</div></div>
+  <div class="m"><div class="v y" id="m-frag">0</div><div class="k">内部碎片(token)</div></div>
+  <div class="m"><div class="v g" id="m-used">0</div><div class="k">已存 token</div></div>
+  <div class="m"><div class="v" id="m-free">0</div><div class="k">空闲块</div></div>
 </div>
 
 <script>
 const DATA = __DATA__;
-
-const PALETTE = [
-  "#4da3ff", "#ffb84d", "#3ddc84", "#ff6b6b", "#b78cff",
-  "#4dd8d8", "#ff8cc8", "#a3d94d", "#ff9a4d", "#6cb5ff",
-  "#c9d94d", "#4dffb8", "#ff4d9a", "#9a4dff", "#4db8ff"
-];
+const PALETTE = ["#4da3ff","#ffb84d","#3ddc84","#ff6b6b","#b78cff",
+                 "#4dd8d8","#ff8cc8","#a3d94d","#ff9a4d","#6cb5ff",
+                 "#c9d94d","#4dffb8"];
 const colorOf = id => id == null ? null : PALETTE[id % PALETTE.length];
 
 let idx = 0, timer = null, playing = false;
 
-/* ---------- 渲染一个面板 ---------- */
-function renderPanel(el, p, sideLabel) {
-  const bs = p.block_size;
-  const cells = p.blocks.map(b => {
-    const col = colorOf(b.owner);
-    const ratio = bs ? (b.used / bs) : 0;
-    const fillStyle = col
-      ? `height:${(ratio * 100).toFixed(1)}%;background:${col};opacity:${0.35 + 0.65 * ratio};`
-      : "";
-    const border = col ? `border-color:${col}55;` : "";
-    return `<div class="blk" style="${border}" title="block ${b.id} · owner=${
-      b.owner === null ? 'free' : 'req' + b.owner} · used=${b.used}/${bs}">
-      <div class="fill" style="${fillStyle}"></div>
-      <div class="lbl">${b.used || ''}</div>
-    </div>`;
-  }).join("");
-
-  const reqs = p.requests.map(r => {
-    const col = colorOf(r.id);
-    const pct = Math.min(100, (r.tokens / r.max_len) * 100);
-    const done = r.state === "finished";
-    const stateTxt = done ? "完成"
-                   : r.state === "running" ? "运行"
-                   : r.state === "rejected" ? "拒绝" : "等待";
-    return `<div class="req ${done ? 'done' : ''}">
-      <span class="dot" style="background:${col}"></span>
-      <span class="nm">req${r.id}</span>
-      <span class="bar"><i style="width:${pct}%;background:${col}"></i></span>
-      <span class="meta">${r.tokens}/${r.max_len} · ${stateTxt}</span>
-    </div>`;
-  }).join("");
-
-  const s = p.stats;
-  const utilPct = (s.util * 100).toFixed(1);
-  const fragPct = s.alloc_cap ? (s.frag / s.alloc_cap * 100).toFixed(0) : "0";
-
-  el.innerHTML = `
-    <h2>${sideLabel} <span class="tag">${p.name}</span></h2>
-    <div class="panelnode">${p.total_blocks} blocks × ${bs} tokens = ${
-      s.total_cap} token 容量</div>
-    <div class="blocks">${cells}</div>
-    <div class="reqs">${reqs}</div>
-    <div class="stats">
-      <div class="stat"><div class="v g">${utilPct}%</div>
-        <div class="k">有效利用率</div></div>
-      <div class="stat"><div class="v y">${s.alloc_ratio < 0.001 ? 0 :
-        (s.alloc_ratio * 100).toFixed(0)}%</div>
-        <div class="k">已占用容量</div></div>
-      <div class="stat"><div class="v r">${s.frag}</div>
-        <div class="k">内部碎片 (token)</div></div>
-      <div class="stat"><div class="v">${s.largest_run}</div>
-        <div class="k">最长空闲连续块</div></div>
-    </div>`;
-  return fragPct;
+function chips(el, arr, cls, fmt) {
+  el.innerHTML = arr.length
+    ? arr.map(x => `<span class="chip ${cls}">${fmt(x)}</span>`).join("")
+    : `<span class="empty">空</span>`;
 }
 
-/* ---------- 渲染一帧 ---------- */
 function render() {
   const f = DATA.frames[idx];
-  renderPanel(document.getElementById("panel-a"), f.a, "A · 连续分配");
-  renderPanel(document.getElementById("panel-b"), f.b, "B · 分页分配");
+  const bs = f.bs;
 
+  /* --- ① 三个队列 --- */
+  chips(document.getElementById("q-wait"), f.waiting, "wait",
+        r => `req${r.id}·${r.prompt}t`);
+  chips(document.getElementById("q-run"), f.running, "run",
+        r => `req${r.id}·${r.tokens}/${r.max}`);
+  chips(document.getElementById("q-fin"), f.finished, "fin",
+        r => `req${r.id}`);
+
+  /* --- ③ 物理块网格 --- */
+  document.getElementById("pool").innerHTML = f.blocks.map(b => {
+    const col = colorOf(b.owner);
+    const ratio = b.ref ? (b.tokens / bs) : 0;
+    const fill = col
+      ? `height:${(ratio*100).toFixed(1)}%;background:${col};opacity:${0.30+0.70*ratio};`
+      : "";
+    const bd = col ? `border-color:${col}66;` : "";
+    return `<div class="blk" style="${bd}" title="block ${b.id} · ref=${b.ref} · tokens=${b.tokens}/${bs}">
+      <div class="fill" style="${fill}"></div>
+      <div class="txt"><b>${b.id}</b><span>${b.ref ? b.tokens + '/' + bs : 'free'}</span></div>
+    </div>`;
+  }).join("");
+  document.getElementById("pf-free").textContent = f.num_free;
+  document.getElementById("pf-run").textContent = f.largest_run;
+  document.getElementById("pf-top").textContent =
+    f.free_stack.length ? f.free_stack[0] : '-';
+
+  /* --- ② KVCacheManager：running 请求占块情况 --- */
+  const mgr = document.getElementById("mgr");
+  const rows = Object.keys(f.tables).map(rid => {
+    const ids = f.tables[rid];
+    const run = f.running.find(r => r.id === +rid);
+    const gen = f.finished.find(r => r.id === +rid);
+    const tokens = run ? run.tokens : (gen ? '—' : '?');
+    const maxTok = run ? run.max : '';
+    const col = colorOf(+rid);
+    return `<div class="reqrow">
+      <span class="dot" style="background:${col}"></span>
+      <span class="rid">req${rid}</span>
+      <span class="blklist">[${ids.join(', ')}]</span>
+      <span class="cnt">${ids.length} 块</span>
+    </div>`;
+  }).join("");
+  mgr.innerHTML = rows || `<div class="empty">暂无请求持有块</div>`;
+
+  /* --- ④ BlockTable 明细 --- */
+  const tbl = Object.keys(f.tables).map(rid => {
+    const ids = f.tables[rid];
+    const pairs = ids.map((p, i) => `L${i}→P${p}`).join("  ");
+    const col = colorOf(+rid);
+    return `<div class="reqrow">
+      <span class="dot" style="background:${col}"></span>
+      <span class="rid">req${rid}</span>
+      <span class="blklist">${pairs || '（空）'}</span>
+    </div>`;
+  }).join("");
+  document.getElementById("table").innerHTML =
+    tbl || `<div class="empty">暂无块表</div>`;
+
+  /* --- ⑤ 事件日志 --- */
+  document.getElementById("events").innerHTML = f.events.map(e => {
+    const label = {
+      arrive:"到达", admit:"接纳", admit_fail:"分配失败",
+      grow:"扩块", grow_fail:"扩块失败", generate:"生成",
+      finish:"完成", idle:"空转"
+    }[e.kind] || e.kind;
+    return `<div class="ev"><span class="k k-${e.kind}">${label}</span>
+      <span class="t">${e.text}</span></div>`;
+  }).join("");
+
+  /* --- ⑥ 指标 --- */
+  const m = f.metrics;
+  document.getElementById("m-util").textContent = (m.util*100).toFixed(1) + "%";
+  document.getElementById("m-alloc").textContent = m.alloc_blocks;
+  document.getElementById("m-frag").textContent = m.frag;
+  document.getElementById("m-used").textContent = m.used;
+  document.getElementById("m-free").textContent = m.free;
+
+  /* --- 控制条 --- */
   document.getElementById("scrub").value = idx;
   document.getElementById("stepbox").textContent =
-    `step ${idx} / ${DATA.frames.length - 1}`;
-
-  const a = f.a.stats, b = f.b.stats;
-  const note = document.getElementById("frag-note");
-  if (a.frag + b.frag > 0) {
-    note.textContent = `内部碎片：连续 ${a.frag} vs 分页 ${b.frag} token`;
-  } else {
-    note.textContent = "";
-  }
+    `${idx} / ${DATA.frames.length - 1}`;
 }
 
-/* ---------- 播放控制 ---------- */
 function setPlaying(v) {
   playing = v;
-  const btn = document.getElementById("play");
-  btn.textContent = v ? "⏸ 暂停" : "▶ 播放";
-  btn.classList.toggle("primary", !v);
+  const b = document.getElementById("play");
+  b.textContent = v ? "⏸ 暂停" : "▶ 播放";
+  b.classList.toggle("pri", !v);
   if (timer) { clearInterval(timer); timer = null; }
   if (v) {
-    const ms = +document.getElementById("speed").value;
     timer = setInterval(() => {
       if (idx >= DATA.frames.length - 1) { setPlaying(false); return; }
       idx++; render();
-    }, ms);
+    }, +document.getElementById("speed").value);
   }
 }
 
 document.getElementById("play").onclick = () => setPlaying(!playing);
-
 document.getElementById("prev").onclick = () => {
-  setPlaying(false);
-  if (idx > 0) { idx--; render(); }
-};
-
+  setPlaying(false); if (idx > 0) { idx--; render(); } };
 document.getElementById("next").onclick = () => {
-  setPlaying(false);
-  if (idx < DATA.frames.length - 1) { idx++; render(); }
-};
-
+  setPlaying(false); if (idx < DATA.frames.length - 1) { idx++; render(); } };
 document.getElementById("reset").onclick = () => {
-  setPlaying(false); idx = 0; render();
-};
-
+  setPlaying(false); idx = 0; render(); };
 document.getElementById("scrub").oninput = e => {
-  setPlaying(false); idx = +e.target.value; render();
-};
-
+  setPlaying(false); idx = +e.target.value; render(); };
 document.getElementById("speed").onchange = () => {
-  if (playing) { setPlaying(false); setPlaying(true); }
-};
-
-/* 键盘：空格播放/暂停，左右单步 */
+  if (playing) { setPlaying(false); setPlaying(true); } };
 document.addEventListener("keydown", e => {
   if (e.code === "Space") { e.preventDefault(); setPlaying(!playing); }
-  else if (e.code === "ArrowLeft") { setPlaying(false); if (idx > 0) { idx--; render(); } }
+  else if (e.code === "ArrowLeft") {
+    setPlaying(false); if (idx > 0) { idx--; render(); } }
   else if (e.code === "ArrowRight") {
-    setPlaying(false);
-    if (idx < DATA.frames.length - 1) { idx++; render(); }
-  }
+    setPlaying(false); if (idx < DATA.frames.length - 1) { idx++; render(); } }
 });
 
-/* ---------- 启动 ---------- */
 document.getElementById("scrub").max = DATA.frames.length - 1;
 render();
 </script>
@@ -405,23 +419,15 @@ render();
 def write_player_html(
     frames: list[dict[str, Any]],
     path: str,
-    title: str = "PagedAttention KV Cache Simulator",
+    title: str = "PagedAttention KV Cache 模拟器",
     subtitle: str = "",
-    autoplay: bool = False,
 ) -> str:
-    """写出自包含的 HTML 播放器，返回文件路径。"""
     import pathlib
 
-    data = {
-        "frames": frames,
-        "n": len(frames),
-    }
-    html = (
-        _TEMPLATE
-        .replace("__TITLE__", title)
-        .replace("__SUBTITLE__", subtitle)
-        .replace("__DATA__", json.dumps(data, ensure_ascii=False))
-    )
+    html = (_TEMPLATE
+            .replace("__TITLE__", title)
+            .replace("__SUBTITLE__", subtitle)
+            .replace("__DATA__", json.dumps({"frames": frames}, ensure_ascii=False)))
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(html, encoding="utf-8")
