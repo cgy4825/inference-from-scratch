@@ -88,6 +88,8 @@ def _frame(snap: Snapshot) -> dict[str, Any]:
         "finished": snap.finished,
         "events": [{"kind": e.kind, "text": e.text} for e in snap.events],
         "pre": snap.preemptions,
+        "hits": snap.shared_hits,
+        "cached": snap.cached_blocks,
         "pending": snap.preempted_pending,
         "lost": sum(r.get("preempted", 0) for r in snap.finished),
         "m": {
@@ -276,7 +278,7 @@ _T = r"""<!DOCTYPE html>
   .k-grow{color:var(--p)} .k-generate{color:var(--acc)}
   .k-finish{color:var(--g)} .k-idle{color:#4d5865}
   .k-admit_fail,.k-grow_fail{color:var(--r)}
-  .k-preempt{color:#ff8c42} .k-hold{color:#c9a227}
+  .k-preempt{color:#ff8c42} .k-hold{color:#c9a227} .k-share{color:#4dd8d8}
 
   .metrics{display:grid;grid-template-columns:repeat(7,1fr);gap:8px;
            background:var(--pnl);border:1px solid var(--line);border-radius:8px;
@@ -376,7 +378,8 @@ _T = r"""<!DOCTYPE html>
   <div class="m"><div class="v y" id="m-frag">0</div><div class="k">内部碎片(token)</div></div>
   <div class="m"><div class="v g" id="m-used">0</div><div class="k">已存 token</div></div>
   <div class="m"><div class="v" id="m-free">0</div><div class="k">空闲块</div></div>
-  <div class="m"><div class="v" id="m-cap">0</div><div class="k">总容量(token)</div></div>
+  <div class="m"><div class="v" id="m-cap" style="color:#4dd8d8">0</div>
+    <div class="k">前缀共享命中</div></div>
   <div class="m"><div class="v" id="m-pre" style="color:#ff8c42">0</div>
     <div class="k">抢占次数</div></div>
 </div>
@@ -423,7 +426,8 @@ function render() {
     const fill = c ? `height:${(ratio*100).toFixed(1)}%;background:${c};opacity:${0.32+0.68*ratio};` : "";
     const bd = c ? `border-color:${c}77;` : "";
     return `<div class="pb" style="${bd}" title="P${b.id} ref=${b.ref} tokens=${b.tokens}/${bs}">
-      <div class="f" style="${fill}"></div><div class="t">${b.id}</div></div>`;
+      <div class="f" style="${fill}"></div>
+      <div class="t">${b.id}${b.ref > 1 ? ' ×' + b.ref : ''}</div></div>`;
   }).join("");
   document.getElementById("p-free").textContent = f.num_free;
   document.getElementById("p-run").textContent = f.largest_run;
@@ -465,7 +469,7 @@ function render() {
     const lab = {arrive:"到达", admit:"接纳", admit_fail:"分配失败",
                  grow:"扩块", grow_fail:"扩块失败", generate:"生成",
                  finish:"完成", idle:"空转", preempt:"⚡抢占",
-                 hold:"暂停接纳"}[e.kind] || e.kind;
+                 hold:"暂停接纳", share:"共享"}[e.kind] || e.kind;
     return `<div class="ev"><span class="k k-${e.kind}">${lab}</span>
       <span class="t">${e.text}</span></div>`;
   }).join("");
@@ -477,7 +481,7 @@ function render() {
   document.getElementById("m-frag").textContent = m.frag;
   document.getElementById("m-used").textContent = m.used;
   document.getElementById("m-free").textContent = m.free;
-  document.getElementById("m-cap").textContent = m.cap;
+  document.getElementById("m-cap").textContent = f.hits || 0;
   const preEl = document.getElementById("m-pre");
   preEl.textContent = f.pre || 0;
   preEl.style.color = f.pre ? "#ff8c42" : "#7d8b9a";
@@ -509,7 +513,7 @@ document.getElementById("reset").onclick = () => {
 
 /* 结构性事件：只有这些发生，画面才有真正变化；
    其余帧只是 token 计数在涨，可以跳过。 */
-const STRUCTURAL = new Set(["arrive","admit","admit_fail","grow","grow_fail","finish","preempt"]);
+const STRUCTURAL = new Set(["arrive","admit","admit_fail","grow","grow_fail","finish","preempt","share"]);
 document.getElementById("skip").onclick = () => {
   setPlaying(false);
   for (let i = idx + 1; i < DATA.frames.length; i++) {

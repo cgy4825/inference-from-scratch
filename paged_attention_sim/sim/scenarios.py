@@ -30,6 +30,7 @@ class Scenario:
     enable_preemption: bool = True
     alloc_mode: str = "paged"      # paged（vLLM）| contiguous（现有系统）
     target_ratio: float = 1.0      # target_len = max_len * ratio（<1 就有内部碎片）
+    shared_prefix_len: int = 0     # 前多少个 token 在所有请求间相同（前缀共享）
 
     @property
     def total_capacity(self) -> int:
@@ -49,6 +50,8 @@ class Scenario:
                 max_len=self.max_len,
                 target_len=max(self.prompt_len,
                                int(self.max_len * self.target_ratio)),
+                prefix_id=0,
+                shared_prefix_len=self.shared_prefix_len,
             )
             for i in range(self.n_requests)
         ]
@@ -115,6 +118,27 @@ SCENARIOS: dict[str, Scenario] = {
         n_requests=9, prompt_len=16, max_len=64,
         arrival_interval=2,
         alloc_mode="paged", target_ratio=0.5,
+    ),
+
+    # ===== 前缀共享（Fig 8）=====
+    "prefix": Scenario(
+        name="prefix",
+        description="12 个请求共享同一段 32 token 前缀（2 个满块）。"
+                    "前缀块被所有请求共用，ref_cnt 升到 12 —— 对应论文 Fig 8 "
+                    "的 parallel sampling",
+        num_blocks=24, block_size=16,
+        n_requests=12, prompt_len=48, max_len=96,
+        arrival_interval=1, shared_prefix_len=32,
+        enable_preemption=True,
+    ),
+    "noprefix": Scenario(
+        name="noprefix",
+        description="同上场景但前缀不共享：每个请求自己占 3 块，"
+                    "只能挤进 6 个并发",
+        num_blocks=24, block_size=16,
+        n_requests=12, prompt_len=48, max_len=96,
+        arrival_interval=1, shared_prefix_len=0,
+        enable_preemption=True,
     ),
 
     "heavy": Scenario(

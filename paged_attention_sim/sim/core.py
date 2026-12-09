@@ -80,6 +80,9 @@ class Request:
     prompt_len: int
     max_len: int                 # 【预留】长度：连续分配按它占空间
     target_len: int | None = None  # 【实际】会生成到哪；None 表示生成到 max_len
+    # 前缀共享：prefix_id 相同的请求，前 shared_prefix_len 个 token 完全一致
+    prefix_id: int = 0
+    shared_prefix_len: int = 0
 
     state: RequestState = RequestState.WAITING
     num_generated: int = 0
@@ -221,8 +224,65 @@ class KVCacheManager:
         self.block_size = pool.block_size
         self.mode = mode          # "paged" | "contiguous"
 
+        # 前缀共享：满块的缓存表
+        self.cache: dict[tuple[int, int], int] = {}     # (prefix_id, 逻辑块号) → 物理块
+        self.bid_to_key: dict[int, tuple[int, int]] = {}  # 反向索引，释放时用
+        self.shared_hits = 0                            # 成功复用的块数
+
     def blocks_needed(self, num_tokens: int) -> int:
         return math.ceil(num_tokens / self.block_size)
+
+    def _share_prefix(self, request: Request) -> list[Event]:
+        """为请求的前缀满块寻找可复用的物理块。
+
+        只有【完全落在共享前缀内】的满块才参与共享——它们的内容不会再变，
+        所以可以安全地让多个请求指向同一物理块，无需 CoW。
+        """
+        events: list[Event] = []
+        n_shared_blocks = min(request.prompt_len, request.shared_prefix_len) \
+            // self.block_size
+        if n_shared_blocks <= 0:
+            return events
+
+        reused: list[int] = []
+        created: list[int] = []
+        for i in range(n_shared_blocks):
+            key = (request.prefix_id, i)
+            bid = self.cache.get(key)
+            if bid is not None and self.pool.blocks[bid].ref_cnt > 0:
+                # 命中：直接共享，ref_cnt += 1
+                self.pool.incref([bid])
+                self.table.append(request.req_id, bid)
+                reused.append(bid)
+                self.shared_hits += 1
+            else:
+                # 未命中：新建一个满块并登记
+                got = self.pool.get_new_blocks(1)
+                if got is None:
+                    break
+                bid = got[0]
+                self.pool.incref([bid])
+                self.table.append(request.req_id, bid)
+                self.pool.blocks[bid].num_tokens = self.block_size
+                self.cache[key] = bid
+                self.bid_to_key[bid] = key
+                created.append(bid)
+
+        if reused:
+            events.append(Event(
+                kind="share", req_id=request.req_id,
+                text=(f"前缀共享：req{request.req_id} 复用已有物理块 {reused}"
+                      f"（ref_cnt 递增，不占新空间）"),
+                data={"reused": reused},
+            ))
+        if created:
+            events.append(Event(
+                kind="grow", req_id=request.req_id,
+                text=(f"前缀的 {len(created)} 个满块首次创建 {created}，"
+                      f"登记进缓存供后续请求复用"),
+                data={"new_blocks": created},
+            ))
+        return events
 
     def allocate_slots(
         self, request: Request, target_tokens: int
@@ -263,6 +323,11 @@ class KVCacheManager:
         # ---- 分页分配（vLLM）----
         need = self.blocks_needed(target_tokens)
         new_ids: list[int] = []
+
+        if have == 0 and request.shared_prefix_len > 0:
+            events.extend(self._share_prefix(request))
+            have = self.table.num_blocks(request.req_id)
+
         if need > have:
             ids = self.pool.get_new_blocks(need - have)
             if ids is None:
@@ -303,6 +368,11 @@ class KVCacheManager:
         ids = list(self.table.get(request.req_id))
         self.pool.decref(ids)
         released = [b for b in ids if self.pool.blocks[b].ref_cnt == 0]
+        # 缓存失效：块真的被回收了，就不能再被后续请求复用
+        for bid in released:
+            key = self.bid_to_key.pop(bid, None)
+            if key is not None and self.cache.get(key) == bid:
+                del self.cache[key]
         self.pool.free_blocks(released)
         self.table.drop(request.req_id)
         return [Event(
@@ -558,6 +628,8 @@ class Engine:
             preempted_pending=sorted(self.preempted_pending),
             preempt_enabled=self.enable_preemption,
             alloc_mode=self.alloc_mode,
+            shared_hits=self.manager.shared_hits,
+            cached_blocks=len(self.manager.cache),
         )
 
 
@@ -585,3 +657,5 @@ class Snapshot:
     preempted_pending: list[int] = field(default_factory=list)
     preempt_enabled: bool = True
     alloc_mode: str = "paged"
+    shared_hits: int = 0
+    cached_blocks: int = 0
