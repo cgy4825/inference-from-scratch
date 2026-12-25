@@ -25,6 +25,18 @@
 
 ---
 
+## GPU kernel 线（2026-12，西电超算 RTX 4090）
+
+从零写 Triton kernel → PagedAttention decode → Qwen2.5-7B 端到端 → CUDA C++ 重写。
+
+| 报告 | 内容 | 关键数字 |
+|---|---|---|
+| [报告九](docs/experiment_report_09_triton_kernels.md) | Triton tutorial 01–05 + PagedAttention decode v1→v3 | decode 400.9 → 62.2 µs（6.45×）；显存 O(N²)→O(N) 32.6× |
+| [报告十](docs/experiment_report_10_end_to_end_qwen.md) | 把 kernel 接进 Qwen2.5-7B | 32K context TPOT 24.10 → 20.00 ms（−17%）；token 17/17 |
+| [报告十一](docs/experiment_report_11_cuda_paged_decode.md) | CUDA C++ 重写 | v1 2.09× 慢 → cp.async 双缓冲后 62.0 µs，与 Triton 持平 |
+
+---
+
 ## 目录结构
 
 ```

@@ -1,0 +1,198 @@
+---
+tags:
+  - experiment
+  - triton
+  - hpc
+  - end-to-end
+status: 完成
+created: 2026-12-25
+---
+
+# 报告十 · 端到端：Qwen2.5-7B 上接入 PagedAttention decode kernel
+
+> 西电超算 · gpu_4090 · RTX 4090 · 2026-12-25
+> jobs：**150874 (A0) · 150888 (A1) · 150897 (A2) · 150900 (A3)**，全部在 gpu06
+> 代码 `D:\ds\hpc\a0_probe.py` → `a3_context_sweep.py`
+
+---
+
+## 0. 一句话
+
+把 Triton 写的 paged decode kernel 接进真实的 Qwen2.5-7B 推理循环：
+
+- **正确性**：prefill logits `max abs diff = 0.000e+00`，贪心 token **17/17 完全一致**（贯穿所有上下文长度）
+- **上下文越长收益越大**：L=4096 −3.1% · 8192 −5.4% · 16384 −9.7% · **32768 −17.0%**
+  （TPOT 24.10 → **20.00 ms**）
+- 短上下文（≤1024）几乎没差别 → 被 **15.28 GB 权重读取**卡住（18 ms ≈ 849 GB/s）
+
+---
+
+## 1. 设定
+
+| 项 | 值 |
+|---|---|
+| 模型 | Qwen2.5-7B-Instruct-1M（`Qwen2ForCausalLM`）|
+| 架构 | hidden 3584 · 28 layers · Hq 28 · Hkv 4（**G=7**）· D 128 · vocab 152064 |
+| 权重 | fp16 · 7.616 B 参数 · **15.28 GB** |
+| 精度转换 | 原 bf16 → fp16 |
+| transformers | **4.57.6**（5.x 要 torch≥2.6 → 降级）|
+| torch / triton | 2.5.1 / 3.1.0 |
+| GPU | RTX 4090 24GB（gpu06）|
+| baseline | HF sdpa（`attn_implementation="sdpa"`）· `DynamicCache` |
+| ours | 自写 Qwen2 decode loop + paged KV + `gqa_decode_v3`（Triton）|
+| KV block | Bs=32；`block_table = arange(max_blocks)`；`seq_lens` int32 |
+
+---
+
+## 2. A0 侦察（150874）
+
+- 初始：**transformers / safetensors / tokenizers 全无**；`linux.xidian.edu.cn` pip 镜像 **timeout**
+- **tuna 源可用（HTTP 200）** → `pip install --user -i https://pypi.tuna.tsinghua.edu.cn/simple`
+- 装了 transformers **5.27.1** → 它要 torch ≥ 2.6（env 只有 2.5.1）→ `[transformers] Disabling PyTorch…`
+- **降级：transformers 4.57.6 + huggingface_hub 0.36.2 + tokenizers 0.22.2 → OK**
+- 模型在 `~/jhshares/PublicShareGroup/jhadmin_internal/JH_models/Qwen/Qwen2.5-7B-Instruct-1M`
+  （共享模型库**没有** Qwen2.5-1.5B；有 Qwen2.5-7B / Qwen3-8B / Qwen2.5-VL-3B 等）
+- GPU free 23.1 GiB
+
+---
+
+## 3. A1 baseline（150888）
+
+| 指标 | 值 |
+|---|---:|
+| from_pretrained（cpu）| 40.2 s |
+| to(cuda) | 2.6 s |
+| 参数 / 显存 | 7.616 B / 15.28 GB |
+| attn impl | sdpa |
+| prompt tokens | 28 |
+| **TTFT（prefill 28）** | **20.8 ms** |
+| **TPOT median** | **17.99 ms**（min 17.91；max 112.31 是首步冷启动）|
+| tok/s | 55.6 |
+| prefill L=128 / 512 / 1024 | 24.2 / 53.3 / 106.6 ms |
+
+> 15.28 GB ÷ 17.99 ms ≈ **849 GB/s**（标称 1008 的 84%）→ decode 被**权重读取带宽**卡住。
+
+---
+
+## 4. A2 自写 loop 的正确性（150897）
+
+**`our_prefill`**（复用 HF 的 modules）：
+
+```
+embed → 28 × ( input_layernorm → q/k/v_proj → RoPE → 写 paged cache →
+               torch SDPA(is_causal) → o_proj → MLP )
+      → norm → lm_head
+```
+
+**`our_decode_step`**：
+
+```
+新 token → embed → 28 × ( input_layernorm → q/k/v_proj → RoPE →
+       k_caches[i][blk,off] = k ; v_caches[i][blk,off] = v      ← 写进 paged
+       → gqa_decode_v3(q, k_cache[i], v_cache[i], block_table, seq_lens, Bs=32)
+       → o_proj → MLP )
+     → norm → lm_head → argmax
+```
+
+**paged cache**：per-layer `(num_blocks, Bs=32, Hkv=4, D=128)` fp16；
+`block_table = arange(max_blocks)` int32；`seq_lens` int32；`num_splits=1`（短上下文）。
+
+### 对拍结果
+
+| 检查 | 结果 |
+|---|---|
+| prefill last-token logits `max abs diff` | **0.000e+00** |
+| top1 | HF 47 = ours 47 ✅ |
+| 16 个贪心 token | **16/16 相同** ✅ |
+
+### 同作业计时（P=28）
+
+| | prefill | TPOT median | mean | min |
+|---|---:|---:|---:|---:|
+| HF sdpa | 20.3 ms | 17.96 ms | 17.95 | 17.90 |
+| ours v3 | 20.2 ms | **17.74 ms** | 17.77 | 17.70 |
+
+**TPOT ratio ours/HF = 0.988× → 略快 1.2%。**
+
+---
+
+## 5. A3 上下文长度 sweep（150900）
+
+### 5.1 kernel-only sweep（B=1, 1 layer, 随机 KV；µs）
+
+| L | S=1 | S=4 | S=8 | S=16 | S=32 | best |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 25.9 | 18.0 | **15.7** | 17.1 | 17.2 | S=8 |
+| 4096 | 84.3 | 34.5 | 27.6 | **25.4** | 26.7 | S=16 |
+| 8192 | 164.1 | 56.5 | 42.4 | **37.6** | 38.7 | S=16 |
+| 16384 | 322.5 | 98.4 | 69.2 | **63.2** | 63.9 | S=16 |
+| 32768 | 640.4 | 184.7 | 121.9 | **112.0** | 112.3 | S=16 |
+
+**→ B=1 时 grid = Hkv·S = 4S；S=1 只有 4 个 program → split-K 必需。**
+**→ 32768：640.4 → 112.0 µs（5.7×）；4096：84.3 → 25.4（3.3×）**
+
+### 5.2 end-to-end（同作业）
+
+| L | HF prefill ms | HF TPOT ms | our prefill | our TPOT | ours/HF | token match | S |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 655.2* | 18.07 | 24.2 | 18.00 | 0.996 | 17/17 | 8 |
+| 512 | 51.3 | 18.12 | 52.8 | 18.04 | 0.995 | 17/17 | 8 |
+| 1024 | 101.4 | 18.20 | 103.5 | 18.09 | 0.994 | 17/17 | 8 |
+| 2048 | 195.9 | 18.39 | 203.0 | 18.17 | 0.988 | 17/17 | 8 |
+| 4096 | 404.9 | 18.87 | 416.5 | 18.28 | **0.969** | 17/17 | 16 |
+| 8192 | 872.7 | 19.57 | 896.7 | 18.52 | **0.947** | 17/17 | 16 |
+| 16384 | 2463.0 | 21.04 | 2514.4 | 19.00 | **0.903** | 17/17 | 16 |
+| 32768 | 5655.3 | 24.10 | 6013.3 | **20.00** | **0.830** | 17/17 | 16 |
+
+\* L=128 的 HF prefill 655.2 ms 是**首次调用的异常**（A1 的 L=16 同样有 82.5 ms 异常）→ 忽略。
+
+### 5.3 收益（相对 HF）
+
+| L | HF → ours（TPOT）| 相对 |
+|---:|---|---:|
+| 2048 | 18.39 → 18.17 | −1.2% |
+| 4096 | 18.87 → 18.28 | −3.1% |
+| 8192 | 19.57 → 18.52 | −5.4% |
+| 16384 | 21.04 → 19.00 | −9.7% |
+| **32768** | **24.10 → 20.00** | **−17.0%** |
+
+**token match 全程 17/17（每个 L 都比了）→ 数值一致**
+
+---
+
+## 6. 分析
+
+- **18 ms 的底色 = 权重带宽**：15.28 GB / 18 ms ≈ 849 GB/s。
+  → 短上下文的 TPOT 被 weight streaming 卡死；attention 占比小 → 换 kernel 的收益被 **Amdahl** 压住。
+- **上下文变长 → attention 占比上升**：
+  - 32K 时 KV = 2·28·4·32768·128·2 = **1.88 GB / token**
+  - 我们的 per-layer kernel：112.0 µs × 28 层 = **3.14 ms**
+  - HF 24.10 − ours 20.00 = **4.10 ms**（≈ attention 时间）→ 对得上
+- **Amdahl**：32K 省 17% → TPOT **1.20×** 端到端加速（24.10 → 20.00 ms）
+- **prefill 略慢**：32K 时 6013 vs 5655 ms（**+6.3%**）→ ours prefill 走逐层 Python + SDPA，
+  没走 HF 的优化 prefill 路径。**实用组合：prefill 用 HF，decode 用我们的 kernel。**
+- **split-K 对 B=1 长上下文很关键**：单层 32768 从 640.4 µs（S=1）→ 112.0 µs（S=16）= **5.7×**
+
+---
+
+## 7. 局限
+
+- **B=1、贪心**；没有连续批处理 / 多请求 / beam。
+- **长 prompt 是重复 token 拼的**（语义不重要，测 latency）。
+- 只比了 **HF sdpa**（没有比 vLLM 的 paged attention）。
+- 单次测量（A1/A2/A3 的 TPOT 取 16–64 步 median）；没有多 seed。
+- 没有 CUDA graph；Python 开销仍在。
+- KV 是 fp16，跟模型的 fp16 一致；没有量化。
+
+---
+
+## 8. 文件
+
+| 阶段 | 脚本 | job |
+|---|---|---:|
+| A0 侦察 | `a0_probe.py` / `submit_a0.sh` | 150874 |
+| A1 baseline | `a1_baseline.py` / `submit_a1.sh` | 150888 |
+| A2 自写 loop + 对拍 | `a2_paged_e2e.py` / `submit_a2.sh` | 150897 |
+| A3 上下文 sweep | `a3_context_sweep.py` / `submit_a3.sh` | 150900 |
+
+前置：Triton-PagedAttention-Decode（v1→v3 的 kernel 优化）· [报告九](experiment_report_09_triton_kernels.md)
