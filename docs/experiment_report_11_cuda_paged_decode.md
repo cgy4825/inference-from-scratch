@@ -12,7 +12,7 @@ created: 2026-12-25
 # 报告十一 · CUDA C++ 重写 PagedAttention decode：Triton vs CUDA
 
 > 西电超算 · gpu_4090 · RTX 4090（所有 job 都在 **gpu09**）· 2026-12-25
-> jobs：**150921 (B0 工具链) · 150924/150925 (B1 CUDA v1) · 150927/150928 (B2 首次) · 150930/150932 (B2 修复后)**
+> jobs：**150921 (B0 工具链) · 150924/150925 (B1 CUDA v1) · 150927/150928 (B2 首次) · 150930/150932 (B2 修复后) · 150937 (G=7 验证)**
 > 代码：`D:\ds\hpc\paged_decode_cuda.cu` · `paged_decode_cuda_v2.cu` · `b1_cuda_bench.py` · `b2_cuda_v2_bench.py`
 
 ---
@@ -191,10 +191,31 @@ S=16: CUDA 63.0 / 63.0 / 62.9  vs  Triton 63.8 / 63.4 / 63.7  → 0.987 / 0.994 
 
 ---
 
+## 3.4 G=7 验证（Qwen2.5-7B 的形状；job 150937，gpu04）
+
+此前只测了 G=6 / G=1。**Qwen2.5-7B 是 Hq=28, Hkv=4 → G=7**（blockDim = G×32 = 224）。
+
+**正确性 4/4 PASS**（rel 2.058e-4 – 2.068e-4）：lens [1024,500] S=1/4、[777] S=8、[64,33] S=1。
+
+**性能（B=8 L=4096 Hq=28 Hkv=4 D=128 bs=32）**
+
+| S | CUDA µs | CUDA GB/s | Triton µs | Triton GB/s | CUDA/Triton |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 111.7 | **600.7** | 112.4 | 597.3 | 0.994 |
+| 8 | 113.0 | 593.6 | 112.9 | 594.5 | 1.001 |
+| 16 | 116.5 | 576.2 | 114.7 | 585.3 | 1.016 |
+
+**交错 A/B（3 轮，S=8）**：CUDA 112.3 / 112.3 / 112.2 µs vs Triton 112.9 / 113.1 / 112.8 → **0.992 – 0.995×**。
+
+**→ G=7 上也是持平（CUDA 略快 0.5–0.8%）；600.7 GB/s unique = 59.6% peak；blockDim 224 也正常。**
+**→ 「CUDA kernel 只在 G=6 上 work」的质疑 → 不会了。**
+
+---
+
 ## 5. 局限
 
 - 只测 **block_size=32**（CUDA kernel `template<D=128, BN=32>`，`block_size != 32` 返回 −1）
-- 只做了 **GQA (G=6) / MHA (G=1)** 两种配置；没在 Qwen2.5-7B 的 G=7 上跑
+- GQA G=6 / G=7 / MHA G=1 都验过；没测 G=2/4 等中间值
 - **没用 Tensor Core** 的 CUDA（FMA 版）—— 因为 memory-bound 所以够；真要 compute-bound 得用 mma
 - cp.async 用 **4 字节**粒度（shared padding=130 只 4B 对齐）→ 16B + swizzle 还没做
 - 没有 ncu profiling（occupancy / L2 命中 / stall 原因都是推断）
@@ -205,7 +226,7 @@ S=16: CUDA 63.0 / 63.0 / 62.9  vs  Triton 63.8 / 63.4 / 63.7  → 0.987 / 0.994 
 1. **CUDA + mma**（wmma / mma.sync）：验证「memory-bound 下 Tensor Core 无用」这个说法
 2. **16B cp.async + swizzle**（ST=136 或 XOR swizzle）→ 更少指令
 3. **BN=64** 的 CUDA 模板（每 lane 2 token）
-4. **G=7（Qwen2.5-7B）** 配置下的 CUDA correctness + perf
+4. ~~G=7（Qwen2.5-7B）配置下的 CUDA correctness + perf~~ ✅ 已完成（§3.4，job 150937）
 5. **端到端**：把 CUDA v2 换进 a2 的 decode loop，对比 Triton 版的 TPOT
 6. ncu：看真正的 stall reason（long scoreboard? MIO?）
 
@@ -222,5 +243,6 @@ S=16: CUDA 63.0 / 63.0 / 62.9  vs  Triton 63.8 / 63.4 / 63.7  → 0.987 / 0.994 
 | 150928 | B2 首次 bench → **S>1 FAIL**（expf 尺度 bug）| b2.150928.out |
 | 150930 | B2 修复后重编译 | b2build.150930.out |
 | 150932 | B2 修复后 bench → **5/5 PASS** | b2.150932.out |
+| 150937 | **G=7 验证**（Hq=28 Hkv=4）→ 4/4 PASS；CUDA/Triton 0.99× | b3.150937.out |
 
 **相关**：Triton-PagedAttention-Decode（Triton v1→v3）· [报告十](experiment_report_10_end_to_end_qwen.md) · [报告九](experiment_report_09_triton_kernels.md) · Triton实验读本-03-PagedAttention-decode
