@@ -35,6 +35,7 @@
 | [报告十](docs/experiment_report_10_end_to_end_qwen.md) | 把 kernel 接进 Qwen2.5-7B | 32K context TPOT 24.10 → 20.00 ms（−17%）；token 17/17 |
 | [报告十一](docs/experiment_report_11_cuda_paged_decode.md) | CUDA C++ 重写 | v1 2.09× 慢 → cp.async 双缓冲后 62.0 µs，与 Triton 持平 |
 | [报告十二](docs/experiment_report_12_vllm_paged_attention.md) | vLLM 0.6.6 paged attention 对标 | 同一 shape 下仍快 1.10–1.84×（B=8 L=4096：62.6 vs 69.0 µs）|
+| [报告十三](docs/experiment_report_13_chunked_prefill.md) | Chunked Prefill 实验 + Tensor Core roofline | 4000-token prefill：decode 尖峰 377.6→54.6 ms；OI=6 → memory-bound |
 
 ---
 
