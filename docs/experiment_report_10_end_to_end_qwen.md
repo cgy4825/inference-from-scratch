@@ -10,9 +10,9 @@ created: 2026-12-25
 
 # 报告十 · 端到端：Qwen2.5-7B 上接入 PagedAttention decode kernel
 
-> 西电超算 · gpu_4090 · RTX 4090 · 2026-12-25
-> jobs：**150874 (A0) · 150888 (A1) · 150897 (A2) · 150900 (A3)**，全部在 gpu06
-> 代码 `D:\ds\hpc\a0_probe.py` → `a3_context_sweep.py`
+> 西电超算 · gpu_4090 · RTX 4090 · 2026-12-25（A4 于 12-27 补）
+> jobs：**150874 (A0) · 150888 (A1) · 150897 (A2) · 150900 (A3) · 153949 (A4 并发)**，全部在 gpu06（A4 在 gpu04）
+> 代码 `D:\ds\hpc\a0_probe.py` → `a4_batched_e2e.py`
 
 ---
 
@@ -160,6 +160,28 @@ embed → 28 × ( input_layernorm → q/k/v_proj → RoPE → 写 paged cache �
 
 ---
 
+## 5.5 A4 端到端并发（2026-12-27，job 153949，gpu04）
+
+**Qwen2.5-7B · prompt L=1024 · decode 16 步 · B ∈ {1,4,8,16}**
+`our_prefill_batched` / `our_decode_batched`（paged KV, block_table (B,max_blocks), `gqa_decode_v3` num_splits=4）
+vs HF sdpa + DynamicCache（batched）。
+
+| B | HF TTFT | ours TTFT | HF TPOT | ours TPOT | HF tok/s | ours tok/s | peak HF / ours | tok match |
+|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| 1 | 130.2 | 107.8 | 18.26 | 18.36 | 54.8 | 54.5 | 15.49 / 15.55 | 1/1 |
+| 4 | 388.6 | 395.9 | 19.55 | 19.05 | 204.6 | 210.0 | 16.10 / 16.22 | 4/4 |
+| 8 | 798.3 | 804.4 | 20.40 | 19.45 | 392.3 | 411.3 | 16.92 / 17.15 | 8/8 |
+| 16 | 2138.7 | 2148.7 | 21.97 | **20.29** | 728.3 | **788.5** | 18.56 / 19.07 | 16/16 |
+
+- **正确性**：B=4 prefill last logits `max abs diff 0.000e+00`，first-token top1 相同；每个 B 最后一 step token 全对
+- **吞吐**：ours 54.5 → 210.0 → 411.3 → **788.5 tok/s**（B=1→16 的 14.5×）；
+  相对 HF：B=4 **+2.6%** · B=8 **+4.8%** · B=16 **+8.3%**
+- **TPOT** 随 B 上升（HF 18.26→21.97；ours 18.36→20.29），**ours 涨得慢** → B≥4 全线领先（B=16 **−7.6%**）
+- **TTFT** 持平（+1–2%）；**B=1 的 HF TTFT 130.2 是冷启动异常**（A3 L=1024 = 101.4）
+- peak 显存 ours 略高 ≈0.5 GB（多一份 paged cache）
+
+---
+
 ## 6. 分析
 
 - **18 ms 的底色 = 权重带宽**：15.28 GB / 18 ms ≈ 849 GB/s。
@@ -177,7 +199,7 @@ embed → 28 × ( input_layernorm → q/k/v_proj → RoPE → 写 paged cache �
 
 ## 7. 局限
 
-- **B=1、贪心**；没有连续批处理 / 多请求 / beam。
+- **静态 batch（B=1→16）、贪心**；没有 continuous batching / beam。
 - **长 prompt 是重复 token 拼的**（语义不重要，测 latency）。
 - 只比了 **HF sdpa**（没有比 vLLM 的 paged attention）。
 - 单次测量（A1/A2/A3 的 TPOT 取 16–64 步 median）；没有多 seed。
@@ -194,5 +216,6 @@ embed → 28 × ( input_layernorm → q/k/v_proj → RoPE → 写 paged cache �
 | A1 baseline | `a1_baseline.py` / `submit_a1.sh` | 150888 |
 | A2 自写 loop + 对拍 | `a2_paged_e2e.py` / `submit_a2.sh` | 150897 |
 | A3 上下文 sweep | `a3_context_sweep.py` / `submit_a3.sh` | 150900 |
+| A4 端到端并发 | `a4_batched_e2e.py` / `submit_a4.sh` | 153949 |
 
 前置：Triton-PagedAttention-Decode（v1→v3 的 kernel 优化）· [报告九](experiment_report_09_triton_kernels.md)
