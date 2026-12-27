@@ -182,6 +182,37 @@ vs HF sdpa + DynamicCache（batched）。
 
 ---
 
+## 5.6 A5 混合 prefill + CUDA v2 decode（2026-12-27，job 154030，gpu05）
+
+**两件事**：
+1. prefill 改用 HF（快）→ 把 DynamicCache 的每层 K/V 写进 paged cache（`hf_prefill_to_paged`）
+2. decode 换成 **CUDA v2**（cp.async 版，ctypes 调 `libpaged_cuda_v2.so`）
+
+**正确性**：B=2, L=1024 → hybrid prefill + CUDA v2 decode vs HF sdpa → **16/16 token 一致 PASS**
+（layer0 K shape (2,4,1024,128)）
+
+**L=1024 并发 sweep（hybrid+cuda_v2 vs Triton our_prefill+gqa_decode_v3）**
+
+| B | HFpre | tri_pre | hyb_TPOT | tri_TPOT | hyb tok/s | tri tok/s | match | peak |
+|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| 1 | 99.4 | 105.2 | 18.22 | 18.12 | 54.9 | 55.2 | 1/1 | 15.59 |
+| 4 | 382.5 | 389.9 | 18.93 | 18.95 | 211.4 | 211.1 | 4/4 | 16.36 |
+| 8 | 789.8 | 788.1 | 19.11 | 19.31 | 418.6 | 414.2 | 8/8 | 17.42 |
+| 16 | 2137.6 | 2142.4 | **20.03** | **20.13** | **798.9** | **794.9** | 16/16 | 19.62 |
+
+- **hybrid 的 TTFT ≈ HF 的 prefill 时间**（B=1 99.4 ≈ A3 的 HF 101.4）
+- TPOT：CUDA v2 与 Triton 的差 ≤1%（B=16：20.03 vs 20.13）
+- 吞吐：798.9 vs 794.9（B=16，+0.5%）
+
+**L=32768 B=1**：hybrid（HF prefill + convert）**5595.9 ms** vs triton our_prefill 6321.7 ms → **0.885×**
+→ A3 的「prefill +6.3% 回退」消掉了（hybrid ≈ HF 的 prefill 时间，比 triton 快 11.5%）。
+
+> ⚠️ 本次打印的 `conv` 列（77 / 335 / 702 / 1974 / 5126 ms）**不可引用**：
+> `t_c` 之前没 synchronize，转换循环里的 `.item()` 又触发同步 → 把「等 prefill」算进去了。
+> **`HFpre` 是同步后测的总时间，可信。**
+
+---
+
 ## 6. 分析
 
 - **18 ms 的底色 = 权重带宽**：15.28 GB / 18 ms ≈ 849 GB/s。
